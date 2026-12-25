@@ -1,0 +1,1172 @@
+namespace fintax
+
+test "model metadata" {
+    let info = model_info()
+    assert info.0 == 65_536
+    assert info.1 == 25
+    assert info.2 == 0
+    assert model_magic_ok()
+    ()
+}
+
+test "detects all fixture languages without hints" {
+    for name in FIXTURE_NAMES {
+        let bytes = fixture_bytes(name)
+        let detection = detect(bytes)
+        let expected = language_from_name(name) ?? Language.Plain
+        assert detection.language == expected
+        assert detection.confidence >= 0.15
+    }
+    ()
+}
+
+test "detects renamed and dotfile content" {
+    let shell = b"export PATH=\"$HOME/bin:$PATH\"\nalias ll='ls -la'\nif [ -f ~/.extra ]; then\n  . ~/.extra\nfi\n"
+    assert detect(shell).language == Language.Shell
+    let ini = b"[user]\n\tname = Ada\n\temail = ada@example.com\n[core]\n\teditor = vim\n"
+    assert detect(ini).language == Language.Ini
+    let python = b"#!/usr/bin/env python3\nprint('hello from a script')\n"
+    assert detect_with_hints(Option.Some("/tmp/renamed.rs"), python).language == Language.Python
+    let modeline = b"# -*- mode: shell-script -*-\nif true; then echo yes; fi\n"
+    assert detect_with_hints(Option.Some("/tmp/unknown"), modeline).language == Language.Shell
+    let dotfile = detect_with_hints(Option.Some("/tmp/.bashrc"), b"export EDITOR=vim\n")
+    assert dotfile.language == Language.Shell
+    ()
+}
+
+test "markdown with code block prefers markdown" {
+    let text = b"# Using `#[derive(Eq)]`\n\nDeriving equality works by comparing fields.\n\n```rust\n#[derive(Debug, PartialEq, Eq)]\nstruct Point {\n    x: i32,\n    y: i32,\n}\n```\n"
+    assert detect(text).language == Language.Markdown
+    ()
+}
+
+test "analyze reports markdown fenced code segments" {
+    let text = b"# Demo\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\nDone.\n"
+    let analysis = analyze(text)
+    assert analysis.detection.language == Language.Markdown
+    let found = false
+    let start_line = 0u32
+    let end_line = 0u32
+    let language = Language.Plain
+    let has_outer = false
+    for segment in analysis.segments {
+        if segment.kind == .Code && !found {
+            found = true
+            start_line = segment.start_line
+            end_line = segment.end_line
+            language = segment.language
+        }
+        if segment.kind == .Outer {
+            has_outer = true
+        }
+    }
+    assert found
+    assert start_line == 4
+    assert end_line == 6
+    assert language == Language.Rust
+    assert has_outer
+    ()
+}
+
+test "analyze reports html script and style segments" {
+    let text = b"<!doctype html>\n<html>\n<body>\n<script>\nconst x = 1;\nconsole.log(x);\n</script>\n<style>\nbody { color: red; }\n</style>\n</body>\n</html>\n"
+    let analysis = analyze(text)
+    assert analysis.detection.language == Language.Html
+    let code_count = 0u64
+    let s0_line = 0u32
+    let s0_end = 0u32
+    let s0_lang = Language.Plain
+    let s0_hint: Option<Language> = Option.None
+    let s1_line = 0u32
+    let s1_end = 0u32
+    let s1_lang = Language.Plain
+    let s1_hint: Option<Language> = Option.None
+    for segment in analysis.segments {
+        if segment.kind == .Code {
+            if code_count == 0 {
+                s0_line = segment.start_line
+                s0_end = segment.end_line
+                s0_lang = segment.language
+                s0_hint = segment.hint
+            } else if code_count == 1 {
+                s1_line = segment.start_line
+                s1_end = segment.end_line
+                s1_lang = segment.language
+                s1_hint = segment.hint
+            }
+            code_count += 1
+        }
+    }
+    assert code_count == 2
+    assert s0_line == 5
+    assert s0_end == 6
+    assert s0_lang == Language.Javascript
+    assert s0_hint is .Some(h0) && h0 == Language.Javascript
+    assert s1_line == 9
+    assert s1_end == 9
+    assert s1_lang == Language.Css
+    assert s1_hint is .Some(h1) && h1 == Language.Css
+    ()
+}
+
+test "html json script gets json hint" {
+    let text = b"<html>\n<script type=\"application/json\">\n{\"count\": 3, \"enabled\": true}\n</script>\n</html>\n"
+    let analysis = analyze(text)
+    let found = false
+    let language = Language.Plain
+    let hint: Option<Language> = Option.None
+    for segment in analysis.segments {
+        if segment.kind == .Code && !found {
+            found = true
+            language = segment.language
+            hint = segment.hint
+        }
+    }
+    assert found
+    assert language == Language.Json
+    assert hint is .Some(h) && h == Language.Json
+    ()
+}
+
+test "markdown fence hint is reported" {
+    let text = b"# Demo\n\n```rust,no_run\nfn main() {\n    println!(\"hi\");\n}\n```\n"
+    let analysis = analyze(text)
+    let found = false
+    let hint: Option<Language> = Option.None
+    let language = Language.Plain
+    let confidence = 0.0f32
+    let content_confidence = 0.0f32
+    for segment in analysis.segments {
+        if segment.kind == .Code {
+            found = true
+            hint = segment.hint
+            language = segment.language
+            confidence = segment.confidence
+            content_confidence = segment.content_confidence
+        }
+    }
+    assert found
+    assert hint is .Some(h) && h == Language.Rust
+    assert language == Language.Rust
+    assert confidence >= content_confidence
+    ()
+}
+
+test "minimum content is flagged and capped without hints" {
+    let tiny = b"export EDITOR=vim\nalias ll='ls -la'\n"
+    let detection = detect(tiny)
+    assert !detection.sufficient_content
+    assert detection.confidence <= 0.5
+    assert detection.content_confidence <= 0.5
+    let hinted = detect_with_hints(Option.Some("/tmp/.bashrc"), tiny)
+    assert hinted.language == Language.Shell
+    assert !hinted.sufficient_content
+    let prose = b"The committee reviewed the proposal over several meetings. Most members agreed that the new process was clearer, while a few asked for more time to study the details. The chair thanked everyone for their comments and scheduled the next review for the following month. After the meeting, the notes were shared with all interested parties so that nobody missed the decision.\n"
+    let prose_detection = detect(prose)
+    assert prose_detection.language == Language.Plain
+    assert prose_detection.sufficient_content
+    assert prose_detection.confidence > prose_detection.content_confidence
+    ()
+}
+
+test "analyze with hints preserves dotfile behavior" {
+    let analysis = analyze_with_hints(
+        Option.Some("/tmp/.bashrc"),
+        b"export PATH=\"$HOME/bin:$PATH\"\nalias ll='ls -la'\n",
+    )
+    assert analysis.detection.language == Language.Shell
+    ()
+}
+
+test "empty or ambiguous text falls back to plain" {
+    assert detect(b"").language == Language.Plain
+    let prose = b"The train arrived a few minutes after midnight. Most passengers were already asleep, but a few stood by the windows watching small stations pass under the yellow lamps.\n"
+    assert detect_with_hints(Option.Some("/tmp/notes"), prose).language == Language.Plain
+    ()
+}
+
+test "cli reports text and json" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write(
+            "/.bashrc",
+            std.bytes.of_str("export PATH=\"$$HOME/bin:$$PATH\"\nalias ll='ls -la'\n"),
+        )?
+        let args: Vec<str> = ["--json", "/.bashrc"]
+        assert run(args) == 0
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(stdout, "\"language\":\"shell\"")
+        assert std.text.contains(stdout, "\"alternatives\"")
+        assert std.text.contains(stdout, "\"content_confidence\"")
+        assert std.text.contains(stdout, "\"sufficient_content\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        let info_args: Vec<str> = ["--model-info"]
+        assert run(info_args) == 0
+        let info = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(info, "25 classes")
+        ()
+    }
+}
+
+test "cli reports directories without os error" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.create_dir("/dir")?
+        let args: Vec<str> = ["/dir"]
+        assert run(args) == 1
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert std.text.contains(stderr, "is a directory")
+        assert !std.text.contains(stderr, "os error")
+        ()
+    }
+}
+
+test "cli fixture outputs report expected languages and structure" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        for name in FIXTURE_NAMES {
+            let bytes = fixture_bytes(name)
+            std.sys.Fs.write("/fixture", bytes)?
+            std.sys.Stdio.Capture.clear_stdout()
+            let json_args: Vec<str> = ["--json", "--segments", "/fixture"]
+            assert run(json_args) == 0
+            let json_out = std.sys.Stdio.Capture.stdout_text()?
+            assert std.text.contains(json_out, "\"path\":\"/fixture\"")
+            assert std.text.contains(json_out, "\"language\":\"$name\"")
+            assert std.text.contains(json_out, "\"alternatives\":[{\"language\":\"$name\"")
+            assert std.text.contains(json_out, "\"segments\":[")
+            std.sys.Stdio.Capture.clear_stdout()
+            let human_args: Vec<str> = ["/fixture"]
+            assert run(human_args) == 0
+            let human_out = std.sys.Stdio.Capture.stdout_text()?
+            assert std.text.starts_with(human_out, "/fixture: $name (")
+        }
+        ()
+    }
+}
+
+test "symlinked inputs use target metadata and sampling" {
+    provide { std.sys.MemFs } {
+        let data: Vec<u8> = Vec.with_capacity(100_000)
+        let i = 0u64
+        while i < 100_000 {
+            data.push((i % 251u64).to_u8())
+            i += 1
+        }
+        std.sys.Fs.make_dir_all("/real")?
+        std.sys.Fs.write("/real/big", data)?
+        std.sys.Fs.symlink("big", "/real/link")?
+        let direct = read_path("/real/big")?
+        let linked = read_path("/real/link")?
+        assert direct.len() == SAMPLE_SLICES * SAMPLE_SLICE + (SAMPLE_SLICES - 1)
+        assert linked.len() == direct.len()
+        assert std.bytes.eq(direct, linked)
+
+        std.sys.Fs.make_dir_all("/dir")?
+        std.sys.Fs.symlink("dir", "/dirlink")?
+        std.sys.Fs.symlink("missing", "/dangling")?
+        assert path_is_dir("/dirlink")
+        assert !path_is_dir("/dangling")
+        assert !path_is_dir("/absent")
+        ()
+    }
+}
+
+test "modeline hint handles non-ascii values without trapping" {
+    let non_ascii = b"x\n# vim: ft=\xc3\xa9\n"
+    let hints = collect_hints(Option.None, non_ascii)
+    assert hints.len() == 0
+    let bare = b"x\n# ft=python\n"
+    assert collect_hints(Option.None, bare).len() == 0
+    let ascii = b"x\n# vim: ft=python\n"
+    let found = collect_hints(Option.None, ascii)
+    assert found.len() == 1
+    assert found[0].language == Language.Python
+    ()
+}
+
+test "modeline hardening rejects shift=h, left=c, and FILETYPE=json" {
+    let ini = b"[layout]\nshift=h\nleft=c\nwidth = 80\n[theme]\nname = dark\n"
+    assert collect_hints(Option.None, ini).len() == 0
+    assert detect(ini).language == Language.Ini
+
+    let bash = b"export FILETYPE=json\nexport PATH=\"$HOME/bin:$PATH\"\nif [ -n \"$FILETYPE\" ]; then\n  echo \"$FILETYPE\"\nfi\n"
+    assert collect_hints(Option.None, bash).len() == 0
+    assert detect(bash).language == Language.Shell
+
+    // Word containing ex: (e.g. index:) must not count as ex: modeline
+    assert collect_hints(Option.None, b"index: ft=python\n").len() == 0
+    // Boundary before ft= inside a vim: line must reject shift=h but find ft=python
+    let mixed = collect_hints(Option.None, b"# vim: set shift=h ft=python:\n")
+    assert mixed.len() == 1
+    assert mixed[0].language == Language.Python
+    let colon_adj = collect_hints(Option.None, b"/* vi:set ts=4:filetype=c: */\n")
+    assert colon_adj.len() == 1
+    assert colon_adj[0].language == Language.C
+    let ex_syntax = collect_hints(Option.None, b"// ex: syntax=rust\n")
+    assert ex_syntax.len() == 1
+    assert ex_syntax[0].language == Language.Rust
+    ()
+}
+
+test "extension hints include dockerfile, containerfile, mts, cts, and omit hosts from ini" {
+    let docker_ext = collect_hints(Option.Some("/tmp/app.dockerfile"), b"FROM alpine\n")
+    assert docker_ext.len() == 1
+    assert docker_ext[0].language == Language.Docker
+    let container_ext = collect_hints(Option.Some("/tmp/app.containerfile"), b"FROM alpine\n")
+    assert container_ext.len() == 1
+    assert container_ext[0].language == Language.Docker
+    let mts = collect_hints(Option.Some("/tmp/mod.mts"), b"export const x = 1;\n")
+    assert mts.len() == 1
+    assert mts[0].language == Language.Javascript
+    let cts = collect_hints(Option.Some("/tmp/mod.cts"), b"export const x = 1;\n")
+    assert cts.len() == 1
+    assert cts[0].language == Language.Javascript
+
+    let hosts = b"127.0.0.1 localhost\n127.0.1.1 workstation.local workstation\n::1 localhost ip6-localhost ip6-loopback\n"
+    assert collect_hints(Option.Some("/etc/hosts"), hosts).len() == 0
+    ()
+}
+
+test "html_embedded rejects C++ templates, Java generics, backticks, quotes, and comments" {
+    let cpp = b"#include <stdio.h>\n#include <vector>\nstruct Style {\n    int width;\n    int height;\n};\nint main(void) {\n    std::vector<Style> styles;\n    Style item = {10, 20};\n    styles.push_back(item);\n    printf(\"%zu\\n\", styles.size());\n    return 0;\n}\n"
+    let cpp_seg = segment(cpp)
+    assert !cpp_seg.html_embed
+    assert detect(cpp).language == Language.C
+
+    let java_generics = b"import java.util.List;\nclass Demo {\n    List<Script> scripts;\n}\n"
+    assert !segment(java_generics).html_embed
+
+    let md_inline = b"# HTML Notes\n\nAvoid inline `<script>` and `<style>` tags in user content.\n\nUse external assets instead of \"<script>\" strings.\n"
+    let md_seg = segment(md_inline)
+    assert !md_seg.html_embed
+    assert detect(md_inline).language == Language.Markdown
+
+    let commented = b"// <script>\n# <style>\n-- <script>\n"
+    assert !segment(commented).html_embed
+
+    let unclosed_no_doc = b"hello\n<script>\nconst x = 1;\n"
+    assert !segment(unclosed_no_doc).html_embed
+
+    let unclosed_with_doc = b"<!doctype html>\n<html>\n<script src=\"app.js\">\n"
+    assert segment(unclosed_with_doc).html_embed
+    ()
+}
+
+test "markdown fences work without preceding blank line and require empty close info" {
+    let text = b"# Title\nExample:\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n"
+    let seg = segment(text)
+    assert seg.markdown_fence
+    let code_found = false
+    for raw in seg.segments {
+        if raw.kind == .Code {
+            code_found = true
+            assert raw.start_line == 4
+            assert raw.end_line == 6
+            assert raw.hint is .Some(h) && h == Language.Rust
+        }
+    }
+    assert code_found
+    assert detect(text).language == Language.Markdown
+
+    // Closing fence with non-empty info string must not close the block
+    let nested_info = b"Example:\n```rust\nlet a = 1;\n```python\nlet b = 2;\n```\n"
+    let nested_seg = segment(nested_info)
+    assert nested_seg.markdown_fence
+    let nested_end = 0u32
+    for raw in nested_seg.segments {
+        if raw.kind == .Code {
+            nested_end = raw.end_line
+        }
+    }
+    assert nested_end == 5
+
+    // Fences inside // or /// doc comments must be ignored
+    let rust_doc = b"/// Example:\n/// ```rust\n/// fn demo() {}\n/// ```\nfn demo() {}\n"
+    assert !segment(rust_doc).markdown_fence
+    ()
+}
+
+test "sql double-dash 8+ line comments are segmented and comment stripping is context-aware" {
+    let sql = b"-- Header line 1\n-- Header line 2\n-- Header line 3\n-- Header line 4\n-- Header line 5\n-- Header line 6\n-- Header line 7\n-- Header line 8\nSELECT id, name FROM users WHERE active = TRUE;\n"
+    let seg = segment(sql)
+    let comment_found = false
+    for raw in seg.segments {
+        if raw.kind == .Comment {
+            comment_found = true
+            assert raw.start_line == 1
+            assert raw.end_line == 8
+        }
+    }
+    assert comment_found
+
+    let slash_star = strip_comment_markers(b"// * bullet\n// *ptr = 1;")
+    assert std.bytes.eq(slash_star, b"* bullet\n*ptr = 1;\n")
+
+    let hash_star = strip_comment_markers(b"# * bullet")
+    assert std.bytes.eq(hash_star, b"* bullet\n")
+
+    let c_block = strip_comment_markers(b"/*\n * #include <stdio.h>\n * int x = 1;\n */")
+    assert std.bytes.eq(c_block, b"\n#include <stdio.h>\nint x = 1;\n\n")
+    ()
+}
+
+test "triple_quote handles 1-char and 2-char prefixes without off-by-one" {
+    let raw_py = b"def f():\n    r\"\"\"\"\n    line one\n    line two\n    \"\"\"\n    return 1\n"
+    let seg1 = segment(raw_py)
+    let found1 = false
+    for raw in seg1.segments {
+        if raw.kind == .String {
+            found1 = true
+            assert raw.start_line == 2
+            assert raw.end_line == 5
+        }
+    }
+    assert found1
+
+    let rf_py = b"def g():\n    rf\"\"\"\"\n    hello {name}\n    \"\"\"\n    return 2\n"
+    let seg2 = segment(rf_py)
+    let found2 = false
+    for raw in seg2.segments {
+        if raw.kind == .String {
+            found2 = true
+            assert raw.start_line == 2
+            assert raw.end_line == 4
+        }
+    }
+    assert found2
+
+    let u_py = b"u'''\nhello\n'''\n"
+    let seg3 = segment(u_py)
+    let found3 = false
+    for raw in seg3.segments {
+        if raw.kind == .String {
+            found3 = true
+            assert raw.start_line == 1
+            assert raw.end_line == 3
+        }
+    }
+    assert found3
+    ()
+}
+
+test "prose_like handles capitalized stopwords, marker fraction, and inline markdown" {
+    let capitalized = b"The Morning Train Departed Early. I Watched The Fields Passing Under A Bright Sky. We Talked About The Trip And The Plans For Our Arrival At The Harbor.\n"
+    assert prose_like(capitalized)
+
+    // One marker line out of 12 non-blank lines (8.3% < 10%) is still prose_like
+    let mostly_prose = b"The committee reviewed the proposal during the morning session.\nMost members agreed that the schedule was reasonable.\nSeveral participants shared notes from the previous quarter.\nThe chair thanked everyone for preparing their comments early.\n- A single short note remained open for discussion.\nAfter the break the group returned to the main agenda.\nThey discussed how the new checklist would help teams.\nEveryone agreed to share updates before the end of the week.\nThe draft report will be circulated on Friday afternoon.\nAll departments have confirmed they can meet the timeline.\nFurther questions can be sent to the working group.\nThe next meeting is scheduled for Tuesday morning.\n"
+    assert prose_like(mostly_prose)
+
+    // Inline markdown and numbered lists reject prose_like
+    let md_bold = b"The committee reviewed **the proposal** during the morning session. Most members agreed that the new process was clearer, while a few asked for more time to study the details.\n"
+    assert !prose_like(md_bold)
+    let md_link = b"The committee reviewed the proposal during the morning session. Most members agreed that [the notes](https://example.com) were clear and complete for everyone.\n"
+    assert !prose_like(md_link)
+    let md_numbered = b"1. The committee reviewed the proposal during the morning session.\n2. Most members agreed that the new process was clearer and better for all teams.\n"
+    assert !prose_like(md_numbered)
+    ()
+}
+
+test "japanese utf-8 prose is insufficient content and classified as plain" {
+    let jp = b"\xe6\x9d\xb1\xe4\xba\xac\xe3\x81\xae\xe6\x9c\x9d\xe3\x81\xaf\xe9\x9d\x99\xe3\x81\x8b\xe3\x81\xa0\xe3\x81\xa3\xe3\x81\x9f\xe3\x80\x82\xe9\xa7\x85\xe5\x89\x8d\xe3\x81\xae\xe9\x80\x9a\xe3\x82\x8a\xe3\x81\xab\xe3\x81\xaf\xe3\x81\xbe\xe3\x81\xa0\xe4\xba\xba\xe5\xbd\xb1\xe3\x81\x8c\xe5\xb0\x91\xe3\x81\xaa\xe3\x81\x8f\xe3\x80\x81\xe5\x86\xb7\xe3\x81\x9f\xe3\x81\x84\xe9\xa2\xa8\xe3\x81\x8c\xe5\x90\xb9\xe3\x81\x84\xe3\x81\xa6\xe3\x81\x84\xe3\x81\x9f\xe3\x80\x82\xe5\xad\xa3\xe7\xaf\x80\xe3\x81\xae\xe5\xa4\x89\xe3\x82\x8f\xe3\x82\x8a\xe7\x9b\xae\xe3\x81\xab\xe3\x81\xaf\xe3\x81\x84\xe3\x81\xa4\xe3\x82\x82\xe7\xa9\xba\xe6\xb0\x97\xe3\x81\x8c\xe6\xbe\x84\xe3\x82\x93\xe3\x81\xa7\xe3\x81\x8a\xe3\x82\x8a\xe3\x80\x81\xe9\x81\xa0\xe3\x81\x8f\xe3\x81\xae\xe5\xb1\xb1\xe4\xb8\xa6\xe3\x81\xbf\xe3\x81\xbe\xe3\x81\xa7\xe3\x81\xaf\xe3\x81\xa3\xe3\x81\x8d\xe3\x82\x8a\xe3\x81\xa8\xe8\xa6\x8b\xe6\xb8\xa1\xe3\x81\x99\xe3\x81\x93\xe3\x81\xa8\xe3\x81\x8c\xe3\x81\xa7\xe3\x81\x8d\xe3\x82\x8b\xe3\x80\x82\xe6\x97\xa9\xe6\x9c\x9d\xe3\x81\xae\xe9\x9b\xbb\xe8\xbb\x8a\xe3\x81\x8c\xe9\x9d\x99\xe3\x81\x8b\xe3\x81\xab\xe3\x83\x9b\xe3\x83\xbc\xe3\x83\xa0\xe3\x81\xb8\xe5\x85\xa5\xe3\x81\xa3\xe3\x81\xa6\xe3\x81\x8d\xe3\x81\x9f\xe3\x80\x82.,!?()\n"
+    assert jp.len() > 256
+    assert !sufficient_content(jp)
+    let det = detect(jp)
+    assert !det.sufficient_content
+    assert det.language == Language.Plain
+    assert det.confidence <= 0.5
+    assert det.alternatives.len() > 0
+    assert det.alternatives[0].0 == Language.Plain
+    ()
+}
+
+test "empty input and whitespace have plain ranked first in alternatives" {
+    let empty = detect(b"")
+    assert empty.language == Language.Plain
+    assert !empty.sufficient_content
+    assert empty.alternatives.len() > 0
+    assert empty.alternatives[0].0 == Language.Plain
+
+    let ws = detect(b" \t\r\n\x0b\x0c  ")
+    assert ws.language == Language.Plain
+    assert !ws.sufficient_content
+    assert ws.alternatives.len() > 0
+    assert ws.alternatives[0].0 == Language.Plain
+    ()
+}
+
+test "final_distribution does not inflate runner-up under 0.5 confidence cap" {
+    let probs: Vec<f32> = Vec.filled(CLASS_COUNT, 0.0f32)
+    probs[language_index(Language.Plain)] = 0.001
+    probs[language_index(Language.Rust)] = 0.99
+    probs[language_index(Language.C)] = 0.008
+    probs[language_index(Language.Go)] = 0.001
+
+    let dist = final_distribution(probs, language_index(Language.Rust), 0.5)
+    assert dist[language_index(Language.Rust)] == 0.5
+    // Runner-up C must be scaled down, never inflated toward 0.40+
+    assert dist[language_index(Language.C)] <= 0.008
+    assert dist[language_index(Language.Go)] <= 0.001
+    // Capped uncertainty mass routes to Plain and stays <= 0.5
+    assert dist[language_index(Language.Plain)] > 0.45
+    assert dist[language_index(Language.Plain)] <= 0.5
+
+    // When Plain itself is capped at 0.5, runner-up must also not inflate
+    let plain_probs: Vec<f32> = Vec.filled(CLASS_COUNT, 0.0f32)
+    plain_probs[language_index(Language.Plain)] = 0.95
+    plain_probs[language_index(Language.Java)] = 0.04
+    plain_probs[language_index(Language.C)] = 0.01
+    let plain_dist = final_distribution(plain_probs, language_index(Language.Plain), 0.5)
+    assert plain_dist[language_index(Language.Plain)] == 0.5
+    assert plain_dist[language_index(Language.Java)] < 0.1
+    ()
+}
+
+test "read_path does not duplicate bytes between 64KB and 68KB" {
+    provide { std.sys.MemFs } {
+        let len = 67_000u64
+        let data: Vec<u8> = Vec.with_capacity(len)
+        let i = 0u64
+        while i < len {
+            data.push((i % 251u64).to_u8())
+            i += 1
+        }
+        std.sys.Fs.write("/mid.bin", data)?
+        let read_back = read_path("/mid.bin")?
+        assert read_back.len() == len
+        assert std.bytes.eq(read_back, data)
+        ()
+    }
+}
+
+test "detect matches analyze detection on embedded documents" {
+    let md = b"# Guide\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n"
+    let det = detect(md)
+    let ana = analyze(md)
+    assert det.language == ana.detection.language
+    assert det.confidence == ana.detection.confidence
+    assert det.alternatives[0].0 == det.language
+    ()
+}
+
+fn assert_raw_segments_monotonic(segments: [RawSegment]) {
+    let prev_end = 0u32
+    for seg in segments {
+        assert seg.start_line >= 1
+        assert seg.start_line <= seg.end_line
+        if prev_end > 0 {
+            assert seg.start_line == prev_end + 1
+        }
+        prev_end = seg.end_line
+    }
+}
+
+test "python docstring containing fenced code does not trigger markdown or overlap" {
+    let py = b"\"\"\"\nExample response:\n```json\n{\"status\": \"ok\", \"count\": 3}\n```\n\"\"\"\n\nimport json\nfrom pathlib import Path\n\ndef load_config(path: Path) -> dict:\n    return json.loads(path.read_text(encoding=\"utf-8\"))\n"
+    let seg = segment(py)
+    assert !seg.markdown_fence
+    assert_raw_segments_monotonic(seg.segments)
+    let det = detect(py)
+    assert det.language != Language.Markdown
+    assert det.language == Language.Python
+    ()
+}
+
+test "c block comment and bash heredoc with fenced code stay monotonic without markdown_fence" {
+    let c_src = b"/*\n * Example usage:\n```c\nint main(void) {\n    return 0;\n}\n```\n */\n#include <stdio.h>\n\nint add(int a, int b) {\n    return a + b;\n}\n"
+    let c_seg = segment(c_src)
+    assert !c_seg.markdown_fence
+    assert_raw_segments_monotonic(c_seg.segments)
+    assert detect(c_src).language != Language.Markdown
+
+    let sh_src = b"#!/usr/bin/env bash\nset -euo pipefail\ncat <<'EOF'\n```python\ndef demo():\n    return 42\n```\nEOF\necho done\n"
+    let sh_seg = segment(sh_src)
+    assert !sh_seg.markdown_fence
+    assert_raw_segments_monotonic(sh_seg.segments)
+    assert detect(sh_src).language != Language.Markdown
+    ()
+}
+
+test "self-closing html script and style tags do not swallow subsequent html" {
+    let html = b"<!doctype html>\n<html>\n<script src=\"vendor.js\" />\n<head>\n<title>Demo</title>\n<style href=\"base.css\" />\n</head>\n<body>\n<h1>Hello</h1>\n<script>\nconst x = 1;\nconsole.log(x);\n</script>\n</body>\n</html>\n"
+    let seg = segment(html)
+    assert seg.html_embed
+    assert_raw_segments_monotonic(seg.segments)
+    let code_count = 0u64
+    let code_start = 0u32
+    let code_end = 0u32
+    let found_outer_between = false
+    for raw in seg.segments {
+        if raw.kind == .Code {
+            code_count += 1
+            code_start = raw.start_line
+            code_end = raw.end_line
+        }
+        if raw.kind == .Outer && raw.start_line <= 4 && raw.end_line >= 10 {
+            found_outer_between = true
+        }
+    }
+    assert code_count == 1
+    assert code_start == 11
+    assert code_end == 12
+    assert found_outer_between
+    ()
+}
+
+test "plural possessive apostrophe does not invert backtick tracking in html open tag scan" {
+    let md = b"# Notes\n\nUsers' guide for `<script>` tags in templates.\n"
+    assert !segment(md).html_embed
+
+    let html = b"<!doctype html>\n<html>\n<body>\n<p>Users' notes: `ok`</p><script>\nconst x = 1;\n</script>\n</body>\n</html>\n"
+    let seg = segment(html)
+    assert seg.html_embed
+    let code_found = false
+    for raw in seg.segments {
+        if raw.kind == .Code {
+            code_found = true
+            assert raw.start_line == 5
+            assert raw.end_line == 5
+        }
+    }
+    assert code_found
+    ()
+}
+
+test "dockerfile and containerfile filename hints do not override code, doc, or editor extensions" {
+    let py = collect_hints(Option.Some("/repo/dockerfile_parser.py"), b"")
+    assert py.len() == 1
+    assert py[0].language == Language.Python
+
+    let md = collect_hints(Option.Some("/repo/dockerfile.md"), b"")
+    assert md.len() == 1
+    assert md[0].language == Language.Markdown
+
+    let rs = collect_hints(Option.Some("/repo/dockerfile.rs"), b"")
+    assert rs.len() == 1
+    assert rs[0].language == Language.Rust
+
+    assert collect_hints(Option.Some("/repo/dockerfile.vim"), b"").len() == 0
+    assert collect_hints(Option.Some("/repo/dockerfile_parser"), b"").len() == 0
+    assert collect_hints(Option.Some("/repo/containerfile.txt"), b"").len() == 0
+
+    let exact = collect_hints(Option.Some("/repo/Dockerfile"), b"")
+    assert exact.len() == 1
+    assert exact[0].language == Language.Docker
+
+    let prod = collect_hints(Option.Some("/repo/Dockerfile.prod"), b"")
+    assert prod.len() == 1
+    assert prod[0].language == Language.Docker
+
+    let ext = collect_hints(Option.Some("/repo/app.dockerfile"), b"")
+    assert ext.len() == 1
+    assert ext[0].language == Language.Docker
+
+    let container = collect_hints(Option.Some("/repo/Containerfile.alpine"), b"")
+    assert container.len() == 1
+    assert container[0].language == Language.Docker
+    ()
+}
+
+test "read_sequential_bounded reads up to limit and read_path handles empty files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/empty", Vec.new())?
+        let empty = read_path("/empty")?
+        assert empty.len() == 0
+
+        let big: Vec<u8> = Vec.with_capacity(READ_LIMIT + 1024)
+        let i = 0u64
+        while i < READ_LIMIT + 1024 {
+            big.push((i % 251u64).to_u8())
+            i += 1
+        }
+        std.sys.Fs.write("/stream", big)?
+        let fd = std.sys.Fs.open("/stream", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let bounded = read_sequential_bounded(fd, READ_LIMIT)?
+        assert bounded.len() == READ_LIMIT
+        assert std.bytes.eq(bounded, big[..READ_LIMIT])
+        ()
+    }
+}
+
+test "python parity vectors match within 1e-5" {
+    provide { std.sys.Host } {
+        let path = ".fintax-data/parity_vectors.json"
+        if !std.sys.Fs.exists(path)? {
+            return ()
+        }
+        let raw = std.sys.Fs.read(path)?
+        let root = std.json.Cursor.new(raw)
+        let vectors_cur = root.field("vectors")?
+        let count = 0u64
+        let max_feat_diff = 0.0f64
+        let max_norm_diff = 0.0f64
+        let max_logit_diff = 0.0f64
+        while vectors_cur.next_elem()? is .Some(vec_cur) {
+            let content = vec_cur.field("input_utf8")?.as_str()?
+            let want_norm = vec_cur.field("l2_norm")?.as_f64()?
+            let want_pred = vec_cur.field("predicted_label")?.as_str()?
+            let feats_cur = vec_cur.field("features")?
+            let want_feats: Map<u16, f64> = Map.new()
+            while feats_cur.next_field()? is .Some(f) {
+                let k = std.text.parse_u64(f.key_str()?)?
+                let v = f.value.as_f64()?
+                want_feats.insert(k.to_u16(), v)
+            }
+            let logits_cur = vec_cur.field("ftx3_logits")?
+            let want_logits: Vec<f64> = Vec.with_capacity(CLASS_COUNT)
+            while logits_cur.next_elem()? is .Some(lc) {
+                want_logits.push(lc.as_f64()?)
+            }
+
+            let bytes = std.bytes.of_str(content)
+            let extracted = extract_features_with_norm(bytes)
+            let got_feats = extracted.0
+            let got_norm = extracted.1
+
+            let norm_diff = std.f64.abs(got_norm - want_norm)
+            if norm_diff > max_norm_diff {
+                max_norm_diff = norm_diff
+            }
+            assert norm_diff < 1e-5
+            assert got_feats.len() == want_feats.len()
+            for pair in got_feats {
+                let want_v = want_feats.get(pair.0)?
+                let diff = std.f64.abs(pair.1 - want_v)
+                if diff > max_feat_diff {
+                    max_feat_diff = diff
+                }
+                assert diff < 1e-5
+            }
+
+            let got_logits = class_scores_f64(got_feats)
+            assert got_logits.len() == want_logits.len()
+            let best_idx = 0u64
+            let best_val = got_logits[0]
+            for c in 0..CLASS_COUNT {
+                let diff = std.f64.abs(got_logits[c] - want_logits[c])
+                if diff > max_logit_diff {
+                    max_logit_diff = diff
+                }
+                assert diff < 1e-5
+                if got_logits[c] > best_val {
+                    best_val = got_logits[c]
+                    best_idx = c
+                }
+            }
+            let got_pred = language_name(language_from_index(best_idx))
+            assert got_pred == want_pred
+            count += 1
+        }
+        assert count == 15
+        std.sys.Stdio.eprintln("parity OK: count=$count max_norm_diff=$max_norm_diff max_feat_diff=$max_feat_diff max_logit_diff=$max_logit_diff")
+        ()
+    }
+}
+
+test "top-down nesting lets markdown fence own python docstrings and html script blocks" {
+    let md_py = b"# Python Guide\n\n```python\n\"\"\"\nExample docstring inside markdown fence.\n\"\"\"\ndef greet(name: str) -> str:\n    return f\"hello {name}\"\n```\n\nMore explanation.\n"
+    let seg_py = segment(md_py)
+    assert seg_py.markdown_fence
+    assert !seg_py.html_embed
+    assert_raw_segments_monotonic(seg_py.segments)
+    let py_code_count = 0u64
+    let py_string_count = 0u64
+    for raw in seg_py.segments {
+        if raw.kind == .Code {
+            py_code_count += 1
+            assert raw.start_line == 4
+            assert raw.end_line == 8
+            assert raw.hint is .Some(h) && h == Language.Python
+        }
+        if raw.kind == .String {
+            py_string_count += 1
+        }
+    }
+    assert py_code_count == 1
+    assert py_string_count == 0
+    assert detect(md_py).language == Language.Markdown
+
+    let md_html = b"# Web Guide\n\n```html\n<!doctype html>\n<html>\n<body>\n<script>\nconst x = 1;\nconsole.log(x);\n</script>\n</body>\n</html>\n```\n\nDone.\n"
+    let seg_html = segment(md_html)
+    assert seg_html.markdown_fence
+    assert !seg_html.html_embed
+    assert_raw_segments_monotonic(seg_html.segments)
+    let html_code_count = 0u64
+    for raw in seg_html.segments {
+        if raw.kind == .Code {
+            html_code_count += 1
+            assert raw.start_line == 4
+            assert raw.end_line == 12
+            assert raw.hint is .Some(h) && h == Language.Html
+        }
+    }
+    assert html_code_count == 1
+    assert detect(md_html).language == Language.Markdown
+
+    // Reverse direction: Python triple-quoted string containing ```json stays Python
+    let py_md = b"\"\"\"\nSchema:\n```json\n{\"ok\": true}\n```\n\"\"\"\n\ndef check(x: int) -> bool:\n    return x > 0\n"
+    let seg_rev = segment(py_md)
+    assert !seg_rev.markdown_fence
+    assert_raw_segments_monotonic(seg_rev.segments)
+    assert detect(py_md).language == Language.Python
+    ()
+}
+
+test "yaml frontmatter emits yaml code segment and preserves outer markdown" {
+    let md = b"---\ntitle: Hello\ndate: 2026-01-01\n---\n# Heading\n\nWelcome to the guide.\n"
+    let seg = segment(md)
+    assert seg.yaml_frontmatter
+    assert_raw_segments_monotonic(seg.segments)
+    let found_yaml = false
+    for raw in seg.segments {
+        if raw.kind == .Code {
+            found_yaml = true
+            assert raw.start_line == 2
+            assert raw.end_line == 3
+            assert raw.hint is .Some(h) && h == Language.Yaml
+        }
+    }
+    assert found_yaml
+    let analysis = analyze(md)
+    assert analysis.detection.language == Language.Markdown
+    let analyzed_yaml = false
+    for s in analysis.segments {
+        if s.kind == .Code && s.hint is .Some(h) && h == Language.Yaml {
+            analyzed_yaml = true
+            assert s.language == Language.Yaml
+        }
+    }
+    assert analyzed_yaml
+
+    // Multi-document YAML must not be misclassified as Markdown frontmatter
+    let multi_yaml = b"---\napiVersion: v1\nkind: Service\nmetadata:\n  name: web\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n"
+    let yaml_seg = segment(multi_yaml)
+    assert !yaml_seg.yaml_frontmatter
+    assert detect(multi_yaml).language == Language.Yaml
+    ()
+}
+
+test "leading html license comment in markdown is excluded from outer evidence" {
+    let md = b"<!--\nLicensed to the Apache Software Foundation (ASF) under one\nor more contributor license agreements. See the NOTICE file\ndistributed with this work for additional information regarding\ncopyright ownership. The ASF licenses this file to you under the\nApache License, Version 2.0.\n-->\n\n# Apache Project\n\n## Getting Started\n\n- Install dependencies\n- Run tests with `cargo test`\n\nSee [docs](https://example.com) for details.\n"
+    let seg = segment(md)
+    assert_raw_segments_monotonic(seg.segments)
+    assert find_bytes(seg.outer_evidence, b"Apache Software Foundation") is .None
+    assert find_bytes(seg.outer_evidence, b"# Apache Project") is .Some(_)
+    assert detect(md).language == Language.Markdown
+    ()
+}
+
+test "short ini with bare values keeps monotonic alternatives under insufficient content cap" {
+    let short_ini = b"[core]\neditor = vim\nbranch = main\n[user]\nname = Ada Lovelace\n"
+    let det = detect(short_ini)
+    assert !det.sufficient_content
+    assert det.language == Language.Ini
+    assert det.confidence <= INSUFFICIENT_CONFIDENCE_CAP
+    assert det.alternatives.len() == CLASS_COUNT
+    assert det.alternatives[0].0 == Language.Ini
+    let prev = det.confidence
+    for alt in det.alternatives {
+        assert alt.1 <= prev + 1e-6
+        assert alt.1 <= INSUFFICIENT_CONFIDENCE_CAP + 1e-6
+        prev = alt.1
+    }
+
+    // Also verify final_distribution clamps runner-ups when confidence is low
+    let skewed: Vec<f32> = Vec.filled(CLASS_COUNT, 0.0f32)
+    skewed[language_index(Language.Ini)] = 0.15
+    skewed[language_index(Language.Toml)] = 0.80
+    skewed[language_index(Language.Python)] = 0.05
+    let dist = final_distribution(skewed, language_index(Language.Ini), 0.35)
+    assert dist[language_index(Language.Ini)] == 0.35
+    for p in dist {
+        assert p <= 0.35 + 1e-6
+    }
+    ()
+}
+
+test "has_ini_bare_values ignores toml multiline triple-quoted arrays and inline table trailing commas" {
+    let toml_ml_array = b"[tool.demo]\nscripts = [\n    \"\"\"\n    key = bare value here\n    \"\"\",\n    '''\n    other = bare value\n    ''',\n]\n"
+    assert !has_ini_bare_values(toml_ml_array)
+
+    let toml_inline_table = b"[dependencies]\nserde = {\n    version = \"1.0\",\n    optional = true,\n    retries = 3,\n}\n"
+    assert !has_ini_bare_values(toml_inline_table)
+    ()
+}
+
+test "hardened modeline and shebang hints handle backticks, bare emacs mode, indentation, and bom" {
+    // Backticked and quoted modelines in Markdown must not hijack Markdown
+    let md_bt = b"# Editor Config\n\nPut `-*- mode: python -*-` at the top of a script.\nAlso avoid `vim: ft=ruby` in docs.\n"
+    assert collect_hints(Option.None, md_bt).len() == 0
+    assert detect_with_hints(Option.Some("/repo/README.md"), md_bt).language == Language.Markdown
+
+    let md_heading_bt = b"# Using `-*- mode: python -*-` in scripts\n\nDetails follow.\n"
+    assert collect_hints(Option.None, md_heading_bt).len() == 0
+
+    let md_double_bt = b"# Note: ``-*- mode: python -*-`` and \"-*- mode: ruby -*-\"\n"
+    assert collect_hints(Option.None, md_double_bt).len() == 0
+
+    // Bare Emacs shorthand modes in comment context
+    let bare_java = collect_hints(Option.None, b"# -*- java -*-\nclass A {}\n")
+    assert bare_java.len() == 1
+    assert bare_java[0].language == Language.Java
+
+    let bare_make = collect_hints(Option.None, b"# -*- Makefile -*-\nall:\n\techo hi\n")
+    assert bare_make.len() == 1
+    assert bare_make[0].language == Language.Make
+
+    let bare_py = collect_hints(Option.None, b"// -*- python -*-\nprint(1)\n")
+    assert bare_py.len() == 1
+    assert bare_py[0].language == Language.Python
+
+    // Indented shebang inside Markdown 4-space code block must not hijack Markdown
+    let md_indented_shebang = b"    #!/usr/bin/env bash\n    echo hi\n\n# Shell Scripting Notes\n\nUse a shebang on the first line of an executable script.\nSee `docs/scripts.md` and [the guide](https://example.com) for details.\n\n- Mark scripts executable with `chmod +x`\n- Quote variable expansions properly\n"
+    assert collect_hints(Option.None, md_indented_shebang).len() == 0
+    assert detect_with_hints(Option.Some("/repo/GUIDE.md"), md_indented_shebang).language == Language.Markdown
+
+    // UTF-8 BOM + column-0 shebang is recognized
+    let bom_py = b"\xef\xbb\xbf#!/usr/bin/env python3\nprint('ok')\n"
+    let bom_hints = collect_hints(Option.None, bom_py)
+    assert bom_hints.len() == 1
+    assert bom_hints[0].language == Language.Python
+    assert detect(bom_py).language == Language.Python
+
+    // dockerignore and ignore extensions are not Dockerfiles
+    assert collect_hints(Option.Some("/repo/Dockerfile.dockerignore"), b"node_modules\n").len() == 0
+    assert collect_hints(Option.Some("/repo/Dockerfile.ignore"), b"target/\n").len() == 0
+    ()
+}
+
+test "magic header hints detect php, html/xml/svg, docker syntax, diff, and java package" {
+    let php = collect_hints(Option.None, b"<?php\necho 'hello';\n")
+    assert php.len() == 1
+    assert php[0].language == Language.Php
+    assert detect(b"<?php\necho 'hello';\n").language == Language.Php
+
+    let xml = collect_hints(Option.None, b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root/>\n")
+    assert xml.len() == 1
+    assert xml[0].language == Language.Html
+
+    let doctype = collect_hints(Option.None, b"  <!DOCTYPE html>\n<html></html>\n")
+    assert doctype.len() == 1
+    assert doctype[0].language == Language.Html
+
+    let svg = collect_hints(Option.None, b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n")
+    assert svg.len() == 1
+    assert svg[0].language == Language.Html
+
+    let docker = collect_hints(Option.None, b"# syntax=docker/dockerfile:1\nFROM alpine\n")
+    assert docker.len() == 1
+    assert docker[0].language == Language.Docker
+    assert detect(b"# syntax=docker/dockerfile:1\nFROM alpine\n").language == Language.Docker
+
+    let git_diff = collect_hints(Option.None, b"diff --git a/x b/x\n--- a/x\n+++ b/x\n")
+    assert git_diff.len() == 1
+    assert git_diff[0].language == Language.Diff
+
+    let unified_diff = collect_hints(Option.None, b"Index: foo.txt\n--- foo.txt\n+++ foo.txt\n@@ -1,2 +1,2 @@\n-old\n+new\n")
+    assert unified_diff.len() == 1
+    assert unified_diff[0].language == Language.Diff
+
+    let java_pkg = collect_hints(Option.None, b"/*\n * License header\n */\npackage com.google.gson.stream;\n\npublic final class JsonToken {}\n")
+    assert java_pkg.len() == 1
+    assert java_pkg[0].language == Language.Java
+    assert detect(b"package com.google.gson.stream;\n").language == Language.Java
+
+    // Go package without semicolon must not trigger Java magic header
+    let go_pkg = collect_hints(Option.None, b"package main\n\nfunc main() {}\n")
+    assert go_pkg.len() == 0
+
+    // Markdown containing a fenced Java example must not trigger Java magic header
+    let md_java = b"# Java Example\n\n```java\npackage com.google.gson.stream;\n```\n"
+    assert collect_hints(Option.None, md_java).len() == 0
+    assert detect(md_java).language == Language.Markdown
+    ()
+}
+
+test "prose_like rejects markdown setext headings and horizontal rules" {
+    let setext_h1 = b"Project Overview\n================\n\nThe committee reviewed the proposal over several meetings. Most members agreed that the new process was clearer, while a few asked for more time to study the details. The chair thanked everyone for their comments and scheduled the next review for the following month.\n"
+    assert !prose_like(setext_h1)
+
+    let setext_h2 = b"Section Summary\n---------------\n\nThe committee reviewed the proposal over several meetings. Most members agreed that the new process was clearer, while a few asked for more time to study the details. The chair thanked everyone for their comments and scheduled the next review for the following month.\n"
+    assert !prose_like(setext_h2)
+
+    let short_hr = b"The committee reviewed the proposal over several meetings.\n\n---\n\nMost members agreed that the new process was clearer for everyone.\n"
+    assert !prose_like(short_hr)
+    ()
+}
+
+test "read_stdin_bounded caps stdin reads at READ_LIMIT" {
+    provide { std.sys.Stdio.Capture } {
+        let big: Vec<u8> = Vec.with_capacity(READ_LIMIT + 2048)
+        let i = 0u64
+        while i < READ_LIMIT + 2048 {
+            big.push(97u8 + (i % 26u64).to_u8())
+            i += 1
+        }
+        std.sys.Stdio.Capture.feed(big)
+        let bounded = read_stdin_bounded(READ_LIMIT)?
+        assert bounded.len() == READ_LIMIT
+        assert std.bytes.eq(bounded, big[..READ_LIMIT])
+        ()
+    }
+}
+
+priv fn argmax_scores(scores: [f32]) -> Language {
+    let best = 0u64
+    for i in 1..scores.len() {
+        if scores[i] > scores[best] {
+            best = i
+        }
+    }
+    language_from_index(best)
+}
+
+test "chunked_content_scores detects code after 12 KiB prose header where 8 KiB prefix fails" {
+    let buf: Vec<u8> = Vec.new()
+    // Build > 12 KiB of plain prose header so the first 8 KiB contains zero code
+    let prose_line = b"The committee reviewed the quarterly schedule and documented all administrative notes for archive storage.\n"
+    while buf.len() < 12_500 {
+        buf.push_bytes(prose_line)
+    }
+    // Append ~20 KiB of idiomatic Rust code after the 12 KiB header
+    let rust_block = b"pub struct MetricRing<T> {\n    items: Vec<Option<T>>,\n    head: usize,\n}\nimpl<T: Clone> MetricRing<T> {\n    pub fn push(&mut self, value: T) -> Result<usize, String> {\n        let idx = self.head % self.items.len();\n        self.items[idx] = Some(value);\n        self.head += 1;\n        Ok(idx)\n    }\n}\nfn compute_sum(values: &[i64]) -> i64 {\n    values.iter().copied().fold(0i64, |acc, x| acc.saturating_add(x))\n}\n"
+    while buf.len() < 34_000 {
+        buf.push_bytes(rust_block)
+    }
+    // Single 8 KiB prefix only sees prose -> does NOT classify as Rust
+    let prefix_lang = argmax_scores(content_scores(buf))
+    assert prefix_lang != Language.Rust
+    // Multi-chunk scoring samples across the whole buffer -> detects Rust
+    let chunked_lang = argmax_scores(chunked_content_scores(buf))
+    assert chunked_lang == Language.Rust
+    assert detect(buf).language == Language.Rust
+    ()
+}
+
+priv fn extract_line_range(bytes: [u8], start_line: u32, end_line: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let line_num = 1u32
+    let pos = 0u64
+    let first = true
+    while pos <= bytes.len() {
+        let nl = std.bytes.find_byte(bytes, pos, bytes.len(), '\n')
+        let end = nl
+        if end > pos && bytes[end - 1] == '\r' {
+            end -= 1
+        }
+        if line_num >= start_line && line_num <= end_line {
+            if !first {
+                out.push('\n')
+            }
+            out.push_bytes(bytes[pos..end])
+            first = false
+        }
+        if nl >= bytes.len() || line_num >= end_line {
+            break
+        }
+        pos = nl + 1
+        line_num += 1
+    }
+    out
+}
+
+test "scan_regions and classify_region_bytes agree with analyze on markdown and html" {
+    let md = b"---\ntitle: Polyglot\nversion: 2\n---\n# Overview\n\n```rust\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```\n\n```\ndef greet(name: str) -> str:\n    return f\"hello {name}\"\n```\n\nClosing paragraph.\n"
+    let md_ana = analyze(md)
+    let md_raw = scan_regions(md)
+    assert md_raw.len() == md_ana.segments.len()
+    for i in 0..md_raw.len() {
+        let r = md_raw[i]
+        let s = md_ana.segments[i]
+        assert r.start_line == s.start_line
+        assert r.end_line == s.end_line
+        assert r.kind == s.kind
+        assert r.hint == s.hint
+        let slice = extract_line_range(md, r.start_line, r.end_line)
+        let res = classify_region_bytes(r.kind, r.hint, slice, md_ana.detection.language)
+        assert res.0 == s.language
+        if r.kind != .Outer {
+            assert std.f32.abs(res.1 - s.confidence) < 1e-5
+            assert std.f32.abs(res.2 - s.content_confidence) < 1e-5
+        }
+    }
+
+    let html = b"<!doctype html>\n<html>\n<head>\n<style>\nbody { color: #222; margin: 0; }\n</style>\n</head>\n<body>\n<script>\nfunction run(items) {\n  return items.map((x) => x * 2);\n}\n</script>\n</body>\n</html>\n"
+    let html_ana = analyze(html)
+    let html_raw = scan_regions(html)
+    assert html_raw.len() == html_ana.segments.len()
+    for i in 0..html_raw.len() {
+        let r = html_raw[i]
+        let s = html_ana.segments[i]
+        assert r.start_line == s.start_line
+        assert r.end_line == s.end_line
+        assert r.kind == s.kind
+        assert r.hint == s.hint
+        let slice = extract_line_range(html, r.start_line, r.end_line)
+        let res = classify_region_bytes(r.kind, r.hint, slice, html_ana.detection.language)
+        assert res.0 == s.language
+        if r.kind != .Outer {
+            assert std.f32.abs(res.1 - s.confidence) < 1e-5
+            assert std.f32.abs(res.2 - s.content_confidence) < 1e-5
+        }
+    }
+    ()
+}
+
+test "cli segments discovers code block past 75KB and default mode samples O(1) across >80KB" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let doc: Vec<u8> = Vec.with_capacity(95_000)
+        doc.push_bytes(b"# Huge Documentation\n\n")
+        let line_no = 3u32
+        let pad_line = b"This section explains architecture details and configuration flags for operators.\n"
+        while doc.len() < 75_000 {
+            doc.push_bytes(pad_line)
+            line_no += 1
+        }
+        doc.push_bytes(b"```rust\n")
+        line_no += 1
+        let code_start = line_no
+        doc.push_bytes(b"fn compute(x: u64) -> u64 {\n")
+        line_no += 1
+        doc.push_bytes(b"    x.wrapping_mul(31) + 7\n")
+        line_no += 1
+        doc.push_bytes(b"}\n")
+        let code_end = line_no
+        line_no += 1
+        doc.push_bytes(b"```\n\n")
+        line_no += 2
+        while doc.len() < 90_000 {
+            doc.push_bytes(pad_line)
+            line_no += 1
+        }
+        assert doc.len() >= 90_000
+
+        std.sys.Fs.write("/huge.md", doc)?
+
+        // --segments reads full regular file and reports the block at byte ~75,000 with exact line numbers
+        let seg_args: Vec<str> = ["--json", "--segments", "/huge.md"]
+        assert run(seg_args) == 0
+        let seg_out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(seg_out, "\"language\":\"markdown\"")
+        assert std.text.contains(seg_out, "\"start_line\":${code_start},\"end_line\":${code_end},\"kind\":\"code\",\"language\":\"rust\"")
+
+        // Default mode reads <= 80 KiB + separators in O(1) across a > 80 KiB file
+        let big_code: Vec<u8> = Vec.with_capacity(140_000)
+        let filler = b"The committee reviewed the archived documentation and left these notes for later review.\n"
+        while big_code.len() < 139_800 {
+            big_code.push_bytes(filler)
+        }
+        // Tail modeline at byte ~139,800 (well past 80 KiB)
+        big_code.push_bytes(b"# vim: set ft=python:\n")
+        std.sys.Fs.write("/big_tail", big_code)?
+
+        let sampled = read_path("/big_tail")?
+        assert sampled.len() == SAMPLE_SLICES * SAMPLE_SLICE + (SAMPLE_SLICES - 1)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let det_args: Vec<str> = ["--json", "/big_tail"]
+        assert run(det_args) == 0
+        let det_out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(det_out, "\"language\":\"python\"")
+        ()
+    }
+}

@@ -1,0 +1,10 @@
+## Configuration
+
+Create a `config.toml` next to your project.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `port` | `8080` | HTTP port |
+| `debug` | `false` | Verbose logging |
+
+See also the [FAQ](#faq).

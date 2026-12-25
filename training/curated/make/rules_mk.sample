@@ -1,0 +1,17 @@
+.SUFFIXES:
+.SUFFIXES: .c .o .h
+
+include config.mk
+
+OBJS = main.o parse.o util.o
+
+test: unit-test integration-test
+
+unit-test: $(OBJS)
+	./build/unit
+
+integration-test: all
+	./scripts/integration.sh
+
+clean:
+	$(RM) $(OBJS) all

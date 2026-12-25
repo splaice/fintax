@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Status</title>
+</head>
+<body>
+  <main class="status">
+    <h1>All systems operational</h1>
+    <ul id="services">
+      <li data-status="up">API</li>
+      <li data-status="up">Database</li>
+    </ul>
+  </main>
+</body>
+</html>

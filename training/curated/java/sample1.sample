@@ -1,0 +1,19 @@
+package com.example.app;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class UserService {
+    private final List<String> users = new ArrayList<>();
+
+    public void addUser(String name) {
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("name required");
+        }
+        users.add(name.trim());
+    }
+
+    public int count() {
+        return users.size();
+    }
+}

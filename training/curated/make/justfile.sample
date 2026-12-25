@@ -1,0 +1,13 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+build:
+    cargo build --release
+
+test: build
+    cargo test --all
+
+fmt:
+    cargo fmt --all
+
+clean:
+    cargo clean

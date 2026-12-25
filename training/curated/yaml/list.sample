@@ -1,0 +1,6 @@
+- name: alpha
+  enabled: true
+  weight: 10
+- name: beta
+  enabled: false
+  weight: 20

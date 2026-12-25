@@ -1,0 +1,205 @@
+namespace fintax
+
+const STOPWORDS: [str; 49] = [
+    "the", "of", "and", "to", "in", "a", "is", "that", "for", "with", "as", "by",
+    "on", "are", "be", "this", "it", "or", "from", "at", "an", "was", "were", "has",
+    "have", "not", "but", "they", "their", "you", "your", "we", "our", "i", "he",
+    "she", "his", "her", "which", "who", "will", "can", "if", "all", "any", "such",
+    "shall", "may", "must",
+]
+
+const MARKER_PREFIXES: [str; 14] = [
+    "#", ">", "- ", "* ", "+ ", "```", "~~~", "|", "//", "/*", "<!--", "<", "{", "[",
+]
+
+fn is_word_byte(byte: u8) -> bool {
+    is_ascii_alpha(byte)
+}
+
+fn is_code_symbol(byte: u8) -> bool {
+    match byte {
+        '{' | '}' | '[' | ']' | ';' | '=' | '<' | '>' | '\\' | '|' | '`' | '@' | '$' => true,
+        _ => false,
+    }
+}
+
+fn is_numbered_list_line(trimmed: [u8]) -> bool {
+    let i = 0u64
+    while i < trimmed.len() && is_ascii_digit(trimmed[i]) {
+        i += 1
+    }
+    if i == 0 || i > 3 {
+        return false
+    }
+    i + 1 < trimmed.len() && trimmed[i] == '.' && trimmed[i + 1] == ' '
+}
+
+fn has_inline_markdown(bytes: [u8]) -> bool {
+    let backticks = 0u64
+    let bold_markers = 0u64
+    let link_markers = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '`' {
+            backticks += 1
+            if backticks >= 2 {
+                return true
+            }
+        } else if b == '*' && i + 1 < bytes.len() && bytes[i + 1] == '*' {
+            bold_markers += 1
+            if bold_markers >= 2 {
+                return true
+            }
+            i += 2
+            continue
+        } else if b == ']' && i + 1 < bytes.len() && bytes[i + 1] == '(' {
+            link_markers += 1
+            if link_markers >= 1 {
+                return true
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_setext_underline(trimmed: [u8]) -> bool {
+    if trimmed.len() < 3 {
+        return false
+    }
+    let ch = trimmed[0]
+    if ch != '=' && ch != '-' {
+        return false
+    }
+    for b in trimmed {
+        if b != ch {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_markdown_hr(trimmed: [u8]) -> bool {
+    if trimmed.len() < 3 {
+        return false
+    }
+    let ch = trimmed[0]
+    if ch != '-' && ch != '*' && ch != '_' {
+        return false
+    }
+    let count = 0u64
+    for b in trimmed {
+        if b == ch {
+            count += 1
+        } else if b != ' ' && b != '\t' {
+            return false
+        }
+    }
+    count >= 3
+}
+
+pub fn prose_like(bytes: [u8]) -> bool {
+    let non_ws = 0u64
+    let alpha = 0u64
+    let non_ascii = 0u64
+    let code_symbols = 0u64
+    for byte in bytes {
+        if !is_ascii_ws(byte) {
+            non_ws += 1
+        }
+        if is_ascii_alpha(byte) {
+            alpha += 1
+        }
+        if byte >= 128 {
+            non_ascii += 1
+        }
+        if is_code_symbol(byte) {
+            code_symbols += 1
+        }
+    }
+    if non_ws == 0 {
+        return false
+    }
+    if code_symbols * 100 > non_ws {
+        return false
+    }
+    if has_inline_markdown(bytes) {
+        return false
+    }
+    let non_blank_lines = 0u64
+    let marker_lines = 0u64
+    let prev_text_line = false
+    let start = 0
+    while start <= bytes.len() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        let trimmed = trim_ascii(bytes[start..end])
+        if trimmed.len() > 0 {
+            if prev_text_line && is_setext_underline(trimmed) {
+                return false
+            }
+            non_blank_lines += 1
+            let is_hr = is_markdown_hr(trimmed)
+            let is_marker = is_hr || is_numbered_list_line(trimmed)
+            if !is_marker {
+                for prefix in MARKER_PREFIXES {
+                    if std.bytes.starts_with(trimmed, prefix) {
+                        is_marker = true
+                        break
+                    }
+                }
+            }
+            if is_marker {
+                marker_lines += 1
+            }
+            prev_text_line = !is_hr && !is_setext_underline(trimmed)
+        } else {
+            prev_text_line = false
+        }
+        if end >= bytes.len() {
+            break
+        }
+        start = end + 1
+    }
+    if non_blank_lines > 0 && marker_lines * 10 >= non_blank_lines {
+        return false
+    }
+    if non_ws >= 120 && alpha * 100 >= non_ws * 70 {
+        if !contains_byte(bytes, '.') && !contains_byte(bytes, '!') && !contains_byte(bytes, '?') {
+            return false
+        }
+        let words = 0u64
+        let stop = 0u64
+        let index = 0
+        while index < bytes.len() {
+            if is_word_byte(bytes[index]) {
+                let word_start = index
+                while index < bytes.len() && is_word_byte(bytes[index]) {
+                    index += 1
+                }
+                let word = bytes[word_start..index]
+                words += 1
+                for stopword in STOPWORDS {
+                    if bytes_equal_ignore_ascii_case(word, stopword) {
+                        stop += 1
+                        break
+                    }
+                }
+            } else {
+                index += 1
+            }
+        }
+        return words >= 15 && stop * 100 >= words * 10
+    }
+    if non_ascii >= 60 && non_ascii * 100 >= non_ws * 60 {
+        return try {
+            std.bytes.validate_utf8(bytes)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        }
+    }
+    false
+}

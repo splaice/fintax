@@ -1,0 +1,5 @@
+2026-12-18 09:14:02 INFO starting worker pid=4821
+2026-12-18 09:14:02 INFO connected to database in 14ms
+2026-12-18 09:14:03 WARN retry attempt 1 for job 9912
+2026-12-18 09:14:05 INFO completed job 9912 in 2.1s
+2026-12-18 09:14:06 ERROR connection reset by peer

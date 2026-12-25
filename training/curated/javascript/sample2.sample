@@ -1,0 +1,11 @@
+const fs = require("node:fs");
+const path = require("node:path");
+
+async function loadConfig(dir) {
+  const file = path.join(dir, "config.json");
+  const text = await fs.promises.readFile(file, "utf8");
+  const data = JSON.parse(text);
+  return { ...data, loaded: true };
+}
+
+module.exports = { loadConfig };

@@ -1,0 +1,5 @@
+let mut total = 0;
+for item in items.iter() {
+    total += item.value;
+}
+println!("{}", total);

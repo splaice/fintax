@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="${1:-.}"
+find "$root" -type f -name '*.log' | while IFS= read -r file; do
+    if grep -q "ERROR" "$file"; then
+        echo "failed: $file"
+    else
+        echo "ok: $file"
+    fi
+done

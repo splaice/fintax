@@ -1,0 +1,6 @@
+{
+  "name": "worker",
+  "enabled": true,
+  "replicas": 3,
+  "port": 8080
+}

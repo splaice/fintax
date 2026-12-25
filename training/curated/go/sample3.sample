@@ -1,0 +1,26 @@
+package main
+
+import (
+    "fmt"
+    "time"
+)
+
+func worker(id int, jobs <-chan int, results chan<- int) {
+    for job := range jobs {
+        time.Sleep(time.Duration(job) * time.Millisecond)
+        results <- id*100 + job
+    }
+}
+
+func main() {
+    jobs := make(chan int, 5)
+    results := make(chan int, 5)
+    go worker(1, jobs, results)
+    for i := 0; i < 5; i++ {
+        jobs <- i
+    }
+    close(jobs)
+    for i := 0; i < 5; i++ {
+        fmt.Println(<-results)
+    }
+}

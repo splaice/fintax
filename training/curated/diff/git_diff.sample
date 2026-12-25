@@ -1,0 +1,12 @@
+diff --git a/notes.txt b/notes.txt
+index 3f2a1bc..9e4d7aa 100644
+--- a/notes.txt
++++ b/notes.txt
+@@ -1,7 +1,8 @@
+ greeting: hello
+ owner: team
+-status: draft
++status: published
++reviewed: true
+ notes: keep it short
+ footer: thanks

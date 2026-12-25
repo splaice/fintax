@@ -1,0 +1,6 @@
+name: worker
+replicas: 3
+image: example/worker:latest
+env:
+  LOG_LEVEL: info
+  QUEUE: jobs

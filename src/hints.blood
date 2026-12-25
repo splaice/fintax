@@ -1,0 +1,696 @@
+namespace fintax
+
+@derive(Copy)
+pub struct Hint {
+    pub language: Language,
+    pub bonus: f32,
+    pub confidence: f32,
+}
+
+priv fn strip_utf8_bom(bytes: [u8]) -> [u8] from { bytes } {
+    if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        return bytes[3..]
+    }
+    bytes
+}
+
+priv fn starts_with_ignore_ascii_case(haystack: [u8], prefix: [u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false
+    }
+    bytes_equal_ignore_ascii_case(haystack[..prefix.len()], prefix)
+}
+
+pub fn has_hint(path: Option<str>, bytes: [u8]) -> bool {
+    if path is .Some(p) && filename_hint(p) is .Some(_) {
+        return true
+    }
+    shebang_hint(bytes) is .Some(_)
+        || modeline_hint(bytes) is .Some(_)
+        || magic_header_hint(bytes) is .Some(_)
+}
+
+pub fn collect_hints(path: Option<str>, bytes: [u8]) -> Vec<Hint> {
+    let hints = Vec.new()
+    if path is .Some(p) {
+        let hint = filename_hint(p)
+        if hint is .Some(value) {
+            hints.push(Hint {
+                language: value.0,
+                bonus: value.1,
+                confidence: value.2,
+            })
+        }
+    }
+    if shebang_hint(bytes) is .Some(language) {
+        hints.push(Hint {
+            language,
+            bonus: 10.0,
+            confidence: RULE_SHEBANG,
+        })
+    }
+    if modeline_hint(bytes) is .Some(language) {
+        hints.push(Hint {
+            language,
+            bonus: 10.0,
+            confidence: RULE_MODELINE,
+        })
+    }
+    if magic_header_hint(bytes) is .Some(hint) {
+        hints.push(hint)
+    }
+    hints
+}
+
+pub fn language_from_name(name: str) -> Option<Language> {
+    let trimmed = std.text.trim(name)
+    let trimmed = std.text.trim_matches(trimmed, "\"")
+    let trimmed = std.text.trim_matches(trimmed, "'")
+    let lower = std.text.ascii_lower_str(trimmed)
+    match lower {
+        "sh" | "shell" | "bash" | "zsh" | "ksh" | "fish" | "ash" | "dash"
+        | "shell-script" | "sh-mode" => .Some(Language.Shell),
+        "rs" | "rust" | "rust-mode" => .Some(Language.Rust),
+        "py" | "python" | "python3" | "python-mode" => .Some(Language.Python),
+        "js" | "javascript" | "typescript" | "ts" | "tsx" | "jsx" => {
+            .Some(Language.Javascript)
+        },
+        "go" | "golang" => .Some(Language.Go),
+        "c" | "h" | "cpp" | "c++" | "c-mode" | "c++-mode" => .Some(Language.C),
+        "java" | "java-mode" => .Some(Language.Java),
+        "cs" | "csharp" | "c#" | "csharp-mode" => .Some(Language.Csharp),
+        "swift" | "swift-mode" => .Some(Language.Swift),
+        "kt" | "kotlin" | "kotlin-mode" => .Some(Language.Kotlin),
+        "rb" | "ruby" | "ruby-mode" => .Some(Language.Ruby),
+        "php" | "php-mode" => .Some(Language.Php),
+        "lua" | "lua-mode" => .Some(Language.Lua),
+        "sql" | "sql-mode" => .Some(Language.Sql),
+        "yaml" | "yml" | "yaml-mode" => .Some(Language.Yaml),
+        "toml" | "toml-mode" => .Some(Language.Toml),
+        "md" | "markdown" | "markdown-mode" => .Some(Language.Markdown),
+        "json" | "json-mode" | "jsonc" => .Some(Language.Json),
+        "html" | "xml" | "html-mode" | "nxml-mode" => .Some(Language.Html),
+        "css" | "css-mode" | "scss" => .Some(Language.Css),
+        "ini" | "cfg" | "conf" | "dosini" | "conf-mode" => .Some(Language.Ini),
+        "make" | "makefile" | "makefile-mode" => .Some(Language.Make),
+        "docker" | "dockerfile" | "dockerfile-mode" => .Some(Language.Docker),
+        "diff" | "patch" | "diff-mode" => .Some(Language.Diff),
+        "plain" | "text" | "txt" => .Some(Language.Plain),
+        _ => .None,
+    }
+}
+
+fn path_file_name(path: str) -> str {
+    if std.path.file_name_view(path) is .Some(name) {
+        return name.to_owned()
+    }
+    ""
+}
+
+fn path_extension(path: str) -> str {
+    if std.path.extension_view(path) is .Some(ext) {
+        return ext.to_owned()
+    }
+    ""
+}
+
+fn extension_hint(extension: str) -> Option<Language> {
+    let language = match extension {
+        "rs" => Language.Rust,
+        "py" | "pyi" => Language.Python,
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => Language.Javascript,
+        "go" => Language.Go,
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "cu" => Language.C,
+        "java" => Language.Java,
+        "cs" => Language.Csharp,
+        "swift" => Language.Swift,
+        "kt" | "kts" => Language.Kotlin,
+        "rb" | "rake" | "gemspec" => Language.Ruby,
+        "php" => Language.Php,
+        "lua" => Language.Lua,
+        "sql" => Language.Sql,
+        "yml" | "yaml" => Language.Yaml,
+        "toml" => Language.Toml,
+        "json" | "jsonc" => Language.Json,
+        "md" | "markdown" | "mdx" => Language.Markdown,
+        "sh" | "bash" | "zsh" | "fish" => Language.Shell,
+        "html" | "htm" | "xhtml" | "xml" | "svg" | "vue" => Language.Html,
+        "css" | "scss" | "less" => Language.Css,
+        "ini" | "cfg" | "conf" | "env" => Language.Ini,
+        "mk" | "mak" => Language.Make,
+        "dockerfile" | "containerfile" => Language.Docker,
+        "diff" | "patch" => Language.Diff,
+        _ => return .None,
+    }
+    .Some(language)
+}
+
+fn is_non_docker_extension(extension: str) -> bool {
+    match extension {
+        "txt" | "text" | "rst" | "adoc" | "asciidoc" | "org" | "tex" | "latex" | "rtf"
+        | "man" | "csv" | "tsv" | "log" | "vim" | "el" | "elisp" | "tmlanguage"
+        | "sublime-syntax" | "swp" | "swo" | "bak" | "orig" | "rej" | "lock" | "zig"
+        | "nim" | "dart" | "scala" | "groovy" | "gradle" | "hs" | "lhs" | "ml" | "mli"
+        | "fs" | "fsx" | "erl" | "hrl" | "ex" | "exs" | "clj" | "cljs" | "cljc" | "edn"
+        | "lisp" | "scm" | "rkt" | "pl" | "pm" | "jl" | "awk" | "sed" | "ps1" | "psm1"
+        | "bat" | "cmd" | "nix" | "tf" | "tfvars" | "hcl" | "bzl" | "cmake" | "ninja"
+        | "proto" | "graphql" | "gql" | "json5" | "jsonnet" | "ron" | "kdl" | "svelte"
+        | "astro" | "sass" | "styl" | "wat" | "glsl" | "wgsl" | "sol" | "blood"
+        | "gleam" | "odin" | "cr" | "vhd" | "vhdl" | "sv" | "f90" | "f95" | "asm"
+        | "pas" | "properties" | "plist" | "j2" | "jinja" | "jinja2" | "erb" | "ejs"
+        | "hbs" | "mustache" | "twig" | "dockerignore" | "ignore" => true,
+        _ => false,
+    }
+}
+
+fn filename_hint(path: str) -> Option<(Language, f32, f32)> {
+    let name = std.text.ascii_lower_str(path_file_name(path))
+    let strong = RULE_FILENAME_STRONG
+    match name {
+        ".bashrc" | ".bash_profile" | ".bash_login" | ".bash_logout" | ".bash_aliases"
+        | ".profile" | ".zshrc" | ".zshenv" | ".zprofile" | ".zlogin" | ".zlogout" | ".kshrc"
+        | "pkgbuild" | ".xprofile" | "bashrc" | "zshrc" => {
+            return .Some((Language.Shell, 5.0, strong))
+        },
+        ".gitconfig" | ".editorconfig" | ".npmrc" | ".inputrc" | ".pylintrc" | ".flake8"
+        | ".coveragerc" | ".env" | "sshd_config" => {
+            return .Some((Language.Ini, 5.0, strong))
+        },
+        "makefile" | "gnumakefile" | "bsdmakefile" | "justfile" => {
+            return .Some((Language.Make, 5.0, strong))
+        },
+        "gemfile" | "rakefile" | "vagrantfile" | "brewfile" | "podfile" | "guardfile" => {
+            return .Some((Language.Ruby, 5.0, strong))
+        },
+        "cargo.lock" | "rust-toolchain" | "rust-toolchain.toml" | "uv.lock"
+        | "poetry.lock" => {
+            return .Some((Language.Toml, 5.0, strong))
+        },
+        "readme" | "changelog" => return .Some((Language.Markdown, 4.0, strong)),
+        "dockerfile" | "containerfile" => {
+            return .Some((Language.Docker, 5.0, strong))
+        },
+        _ => {},
+    }
+    let extension = std.text.ascii_lower_str(path_extension(path))
+    if extension_hint(extension) is .Some(language) {
+        return .Some((language, 0.8, RULE_FILENAME_EXTENSION))
+    }
+    if (std.text.starts_with(name, "dockerfile.") || std.text.starts_with(name, "containerfile."))
+        && extension.len() > 0
+        && !is_non_docker_extension(extension)
+    {
+        return .Some((Language.Docker, 5.0, strong))
+    }
+    .None
+}
+
+fn interpreter_language(name: str) -> Option<Language> {
+    let lower = std.text.ascii_lower_str(name)
+    let slash = try { std.text.rfind(lower, "/")? } catch { std.NotFound { .. } => 0u64 }
+    let base = lower
+    if std.text.contains(lower, "/") {
+        base = lower[slash + 1..]
+    }
+    if std.text.starts_with(base, "python") || std.text.starts_with(base, "pypy") {
+        base = "python"
+    }
+    match base {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash" | "mksh" => {
+            .Some(Language.Shell)
+        },
+        "python" => .Some(Language.Python),
+        "node" | "nodejs" | "deno" | "bun" => .Some(Language.Javascript),
+        "ruby" => .Some(Language.Ruby),
+        "php" => .Some(Language.Php),
+        "lua" => .Some(Language.Lua),
+        "rust-script" => .Some(Language.Rust),
+        _ => .None,
+    }
+}
+
+fn shebang_hint(bytes: [u8]) -> Option<Language> {
+    let data = strip_utf8_bom(bytes)
+    if data.len() < 2 || data[0] != '#' || data[1] != '!' {
+        return .None
+    }
+    let end = std.bytes.find_byte(data, 0, data.len(), '\n')
+    let first = data[0..end]
+    let text = try {
+        std.text.from_utf8_slice(first)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let body = std.text.trim(text[2..])
+    let parts = std.text.split_whitespace(body)
+    if parts.len() == 0 {
+        return .None
+    }
+    let first_token = parts[0]
+    let first_language = interpreter_language(first_token)
+    let slash = try {
+        std.text.rfind(first_token, "/")?
+    } catch {
+        std.NotFound { .. } => 0u64,
+    }
+    let base = first_token
+    if std.text.contains(first_token, "/") {
+        base = first_token[slash + 1..]
+    }
+    if base != "env" && first_language is .Some(language) {
+        return .Some(language)
+    }
+    let i = 1
+    while i < parts.len() {
+        let token = parts[i]
+        if !std.text.starts_with(token, "-") && !std.text.contains(token, "=") {
+            if interpreter_language(token) is .Some(language) {
+                return .Some(language)
+            }
+        }
+        i += 1
+    }
+    first_language
+}
+
+priv fn has_modeline_context(trimmed_lower: str) -> bool {
+    std.text.starts_with(trimmed_lower, "#")
+        || std.text.starts_with(trimmed_lower, "//")
+        || std.text.starts_with(trimmed_lower, "/*")
+        || std.text.starts_with(trimmed_lower, "--")
+        || std.text.starts_with(trimmed_lower, ";")
+        || std.text.starts_with(trimmed_lower, "%")
+        || std.text.starts_with(trimmed_lower, "<!--")
+        || std.text.starts_with(trimmed_lower, "vi:")
+        || std.text.starts_with(trimmed_lower, "vim:")
+        || std.text.starts_with(trimmed_lower, "ex:")
+        || std.text.starts_with(trimmed_lower, "-*-")
+}
+
+priv fn mask_quoted_spans(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '`' {
+            let tick_len = 1u64
+            while i + tick_len < bytes.len() && bytes[i + tick_len] == '`' {
+                tick_len += 1
+            }
+            let close: Option<u64> = .None
+            let j = i + tick_len
+            while j < bytes.len() {
+                if bytes[j] == '`' {
+                    let run = 1u64
+                    while j + run < bytes.len() && bytes[j + run] == '`' {
+                        run += 1
+                    }
+                    if run == tick_len {
+                        close = .Some(j + run - 1)
+                        break
+                    }
+                    j += run
+                    continue
+                }
+                j += 1
+            }
+            if close is .Some(end_pos) {
+                while i <= end_pos {
+                    out.push(' ')
+                    i += 1
+                }
+                continue
+            }
+        } else if b == '"' {
+            let close: Option<u64> = .None
+            let j = i + 1
+            while j < bytes.len() {
+                if bytes[j] == '\\' && j + 1 < bytes.len() {
+                    j += 2
+                    continue
+                }
+                if bytes[j] == '"' {
+                    close = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            if close is .Some(end_pos) {
+                while i <= end_pos {
+                    out.push(' ')
+                    i += 1
+                }
+                continue
+            }
+        } else if b == '\'' {
+            let prev_alnum = i > 0 && is_ascii_alnum(bytes[i - 1])
+            if !prev_alnum {
+                let close: Option<u64> = .None
+                let j = i + 1
+                while j < bytes.len() {
+                    if bytes[j] == '\\' && j + 1 < bytes.len() {
+                        j += 2
+                        continue
+                    }
+                    if bytes[j] == '\'' {
+                        close = .Some(j)
+                        break
+                    }
+                    j += 1
+                }
+                if close is .Some(end_pos) {
+                    while i <= end_pos {
+                        out.push(' ')
+                        i += 1
+                    }
+                    continue
+                }
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    out
+}
+
+priv fn is_java_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_' || b == '$'
+}
+
+priv fn is_java_ident_part(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '$'
+}
+
+priv fn is_java_package_decl(trimmed: [u8]) -> bool {
+    if !bytes_starts_with(trimmed, b"package") || trimmed.len() <= 7 {
+        return false
+    }
+    if trimmed[7] != ' ' && trimmed[7] != '\t' {
+        return false
+    }
+    let rest = trim_start_ascii(trimmed[7..])
+    if rest.len() == 0 || !is_java_ident_start(rest[0]) {
+        return false
+    }
+    let i = 0u64
+    while i < rest.len() {
+        if !is_java_ident_start(rest[i]) {
+            return false
+        }
+        i += 1
+        while i < rest.len() && is_java_ident_part(rest[i]) {
+            i += 1
+        }
+        if i < rest.len() && rest[i] == '.' {
+            i += 1
+            if i >= rest.len() {
+                return false
+            }
+        } else {
+            break
+        }
+    }
+    while i < rest.len() && (rest[i] == ' ' || rest[i] == '\t') {
+        i += 1
+    }
+    if i >= rest.len() || rest[i] != ';' {
+        return false
+    }
+    let after = trim_ascii(rest[i + 1..])
+    after.len() == 0 || bytes_starts_with(after, b"//") || bytes_starts_with(after, b"/*")
+}
+
+priv fn magic_header_hint(bytes: [u8]) -> Option<Hint> {
+    let data = strip_utf8_bom(bytes)
+    let trimmed = trim_start_ascii(data)
+    if trimmed.len() == 0 {
+        return .None
+    }
+
+    // <?php followed by whitespace or EOF
+    if starts_with_ignore_ascii_case(trimmed, b"<?php")
+        && (trimmed.len() == 5 || is_ascii_ws(trimmed[5]))
+    {
+        return .Some(Hint {
+            language: Language.Php,
+            bonus: 8.0,
+            confidence: 0.95,
+        })
+    }
+
+    // <?xml , <!doctype html, <html, <svg
+    let is_html_magic = (starts_with_ignore_ascii_case(trimmed, b"<?xml")
+        && trimmed.len() > 5
+        && is_ascii_ws(trimmed[5]))
+        || (starts_with_ignore_ascii_case(trimmed, b"<!doctype html")
+            && (trimmed.len() == 14 || is_ascii_ws(trimmed[14]) || trimmed[14] == '>'))
+        || (starts_with_ignore_ascii_case(trimmed, b"<html")
+            && trimmed.len() > 5
+            && (trimmed[5] == '>' || is_ascii_ws(trimmed[5])))
+        || (starts_with_ignore_ascii_case(trimmed, b"<svg")
+            && trimmed.len() > 4
+            && (trimmed[4] == '>' || is_ascii_ws(trimmed[4])))
+    if is_html_magic {
+        return .Some(Hint {
+            language: Language.Html,
+            bonus: 7.0,
+            confidence: 0.92,
+        })
+    }
+
+    // # syntax=docker/dockerfile on line 1 (case-insensitive)
+    let line1_end = std.bytes.find_byte(data, 0, data.len(), '\n')
+    let line1 = trim_ascii(data[0..line1_end])
+    if line1.len() > 0 && line1[0] == '#' {
+        let after_hash = trim_start_ascii(line1[1..])
+        if starts_with_ignore_ascii_case(after_hash, b"syntax=docker/dockerfile") {
+            return .Some(Hint {
+                language: Language.Docker,
+                bonus: 8.0,
+                confidence: 0.95,
+            })
+        }
+    }
+
+    // diff --git or contiguous unified diff triad (--- / +++ / @@ -) within first 10 lines
+    if bytes_starts_with(trimmed, b"diff --git ") {
+        return .Some(Hint {
+            language: Language.Diff,
+            bonus: 8.0,
+            confidence: 0.95,
+        })
+    }
+    let spans = line_spans(data)
+    let diff_limit = if spans.len() < 10 { spans.len() } else { 10 }
+    if diff_limit >= 3 {
+        let k = 0u64
+        while k + 2 < diff_limit {
+            let l0 = data[spans[k].0..spans[k].1]
+            let l1 = data[spans[k + 1].0..spans[k + 1].1]
+            let l2 = data[spans[k + 2].0..spans[k + 2].1]
+            if bytes_starts_with(l0, b"--- ")
+                && bytes_starts_with(l1, b"+++ ")
+                && bytes_starts_with(l2, b"@@ -")
+            {
+                return .Some(Hint {
+                    language: Language.Diff,
+                    bonus: 8.0,
+                    confidence: 0.95,
+                })
+            }
+            k += 1
+        }
+    }
+
+    // Java package declaration on the first non-comment, non-annotation line within first 30 lines
+    let java_limit = if spans.len() < 30 { spans.len() } else { 30 }
+    let in_block_comment = false
+    let i = 0u64
+    while i < java_limit {
+        let t = trim_ascii(data[spans[i].0..spans[i].1])
+        if in_block_comment {
+            if find_bytes(t, b"*/") is .Some(close_pos) {
+                in_block_comment = false
+                t = trim_ascii(t[close_pos + 2..])
+            } else {
+                i += 1
+                continue
+            }
+        }
+        while bytes_starts_with(t, b"/*") {
+            if find_bytes(t[2..], b"*/") is .Some(close_pos) {
+                t = trim_ascii(t[2 + close_pos + 2..])
+            } else {
+                in_block_comment = true
+                t = t[t.len()..]
+                break
+            }
+        }
+        if in_block_comment || t.len() == 0 || bytes_starts_with(t, b"//") {
+            i += 1
+            continue
+        }
+        if t[0] == '@' {
+            i += 1
+            continue
+        }
+        if is_java_package_decl(t) {
+            return .Some(Hint {
+                language: Language.Java,
+                bonus: 6.0,
+                confidence: 0.88,
+            })
+        }
+        break
+    }
+
+    .None
+}
+
+fn line_spans(bytes: [u8]) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = Vec.new()
+    let start = 0
+    while start <= bytes.len() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        let line_end = end
+        if line_end > start && bytes[line_end - 1] == '\r' {
+            line_end -= 1
+        }
+        spans.push((start, line_end))
+        if end >= bytes.len() {
+            break
+        }
+        start = end + 1
+    }
+    spans
+}
+
+fn find_vim_modeline_colon(lower: str) -> Option<u64> {
+    let n = lower.len()
+    let i = 0u64
+    while i < n {
+        if i == 0 || is_ascii_ws(lower.byte(i - 1)) {
+            if i + 4 <= n
+                && lower.byte(i) == 'v'
+                && lower.byte(i + 1) == 'i'
+                && lower.byte(i + 2) == 'm'
+                && lower.byte(i + 3) == ':'
+            {
+                return .Some(i + 3)
+            }
+            if i + 3 <= n
+                && lower.byte(i) == 'v'
+                && lower.byte(i + 1) == 'i'
+                && lower.byte(i + 2) == ':'
+            {
+                return .Some(i + 2)
+            }
+            if i + 3 <= n
+                && lower.byte(i) == 'e'
+                && lower.byte(i + 1) == 'x'
+                && lower.byte(i + 2) == ':'
+            {
+                return .Some(i + 2)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn modeline_hint(bytes: [u8]) -> Option<Language> {
+    let data = strip_utf8_bom(bytes)
+    let spans = line_spans(data)
+    if spans.len() == 0 {
+        return .None
+    }
+    let count = 5u64
+    let tail_start = if spans.len() > count { spans.len() - count } else { 0 }
+    let i = 0
+    while i < spans.len() {
+        if i >= count && i < tail_start {
+            i += 1
+            continue
+        }
+        let span = spans[i]
+        let line = data[span.0..span.1]
+        let raw_text = try {
+            std.text.from_utf8_slice(line)?
+        } catch {
+            std.Malformed { .. } => {
+                i += 1
+                continue
+            },
+        }
+        let trimmed_lower = std.text.trim(std.text.ascii_lower_str(raw_text))
+        if !has_modeline_context(trimmed_lower) {
+            i += 1
+            continue
+        }
+        let masked_bytes = mask_quoted_spans(line)
+        let masked_text = try {
+            std.text.from_utf8_slice(masked_bytes)?
+        } catch {
+            std.Malformed { .. } => {
+                i += 1
+                continue
+            },
+        }
+        let lower = std.text.ascii_lower_str(masked_text)
+        if std.text.contains(lower, "-*-") {
+            let start_pos = try { std.text.find(lower, "-*-")? } catch { std.NotFound { .. } => 0u64 }
+            if start_pos + 3 <= lower.len() {
+                let rest = lower[start_pos + 3..]
+                if std.text.contains(rest, "-*-") {
+                    let end_pos = try { std.text.find(rest, "-*-")? } catch { std.NotFound { .. } => 0u64 }
+                    let inner = rest[..end_pos].clone()
+                    for part in std.text.split(inner, ";") {
+                        let trimmed = std.text.trim(part)
+                        if std.text.starts_with(trimmed, "mode:") {
+                            let value = std.text.trim(trimmed[5..])
+                            if language_from_name(value) is .Some(language) {
+                                return .Some(language)
+                            }
+                        }
+                    }
+                    let bare = std.text.trim(inner)
+                    if !std.text.contains(bare, ":") && !std.text.contains(bare, ";") {
+                        if language_from_name(bare) is .Some(language) {
+                            return .Some(language)
+                        }
+                    }
+                }
+            }
+        }
+        if find_vim_modeline_colon(lower) is .Some(colon_pos) {
+            for key in ["ft=", "filetype=", "syntax="] {
+                let search_pos = colon_pos + 1
+                while search_pos < lower.len() {
+                    let found: Option<u64> = try {
+                        .Some(std.text.find_from(lower, key, search_pos)?)
+                    } catch {
+                        std.NotFound { .. } => .None,
+                    }
+                    let .Some(index) = found else { break }
+                    let prev = lower.byte(index - 1)
+                    if is_ascii_ws(prev) || prev == ':' {
+                        let rest = lower[index + key.len()..]
+                        let value = ""
+                        for ch in rest.chars() {
+                            if std.text.is_whitespace(ch) || ch == ':' || ch == ';' {
+                                break
+                            }
+                            value.push_char(ch)
+                        }
+                        if language_from_name(value) is .Some(language) {
+                            return .Some(language)
+                        }
+                    }
+                    search_pos = index + key.len()
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}

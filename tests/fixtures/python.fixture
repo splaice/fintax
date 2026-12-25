@@ -1,0 +1,14 @@
+from pathlib import Path
+import csv
+
+def summarize(path: Path):
+    totals = {}
+    with path.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            key = row["category"]
+            totals[key] = totals.get(key, 0) + int(row["amount"])
+    return sorted(totals.items(), key=lambda item: item[1], reverse=True)
+
+if __name__ == "__main__":
+    for category, total in summarize(Path("sales.csv")):
+        print(f"{category}: {total}")

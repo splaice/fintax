@@ -1,0 +1,29 @@
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+
+namespace Demo.Services
+{
+    public interface IStore<T>
+    {
+        Task<T?> GetAsync(string key);
+        Task PutAsync(string key, T value);
+    }
+
+    public sealed class MemoryStore<T> : IStore<T>
+    {
+        private readonly Dictionary<string, T> items = new();
+
+        public Task<T?> GetAsync(string key)
+        {
+            items.TryGetValue(key, out var value);
+            return Task.FromResult(value);
+        }
+
+        public Task PutAsync(string key, T value)
+        {
+            items[key] = value;
+            return Task.CompletedTask;
+        }
+    }
+}

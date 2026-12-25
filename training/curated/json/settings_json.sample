@@ -1,0 +1,10 @@
+{
+  "editor.fontSize": 14,
+  "editor.tabSize": 2,
+  "files.trimTrailingWhitespace": true,
+  "terminal.integrated.fontFamily": "JetBrains Mono",
+  "search.exclude": {
+    "**/target": true,
+    "**/node_modules": true
+  }
+}

@@ -1,0 +1,15 @@
+package demo
+
+fun classify(value: Int): String = when {
+    value < 0 -> "negative"
+    value == 0 -> "zero"
+    value > 100 -> "large"
+    else -> "positive"
+}
+
+fun main() {
+    val numbers = listOf(-2, 0, 7, 120)
+    for (number in numbers) {
+        println("$number is ${classify(number)}")
+    }
+}

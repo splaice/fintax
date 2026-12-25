@@ -1,0 +1,5 @@
+127.0.0.1 localhost
+127.0.1.1 workstation.local workstation
+::1 localhost ip6-localhost ip6-loopback
+192.168.1.20 nas.lan nas
+192.168.1.42 printer.lan printer

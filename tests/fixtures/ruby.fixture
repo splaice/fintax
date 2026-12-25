@@ -1,0 +1,16 @@
+require "set"
+
+class Graph
+  def initialize
+    @edges = Hash.new { |hash, key| hash[key] = Set.new }
+  end
+
+  def add_edge(a, b)
+    @edges[a] << b
+    @edges[b] << a
+  end
+
+  def neighbors(node)
+    @edges[node].to_a
+  end
+end

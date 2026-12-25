@@ -1,0 +1,17 @@
+pkgname=my-tool
+pkgver=0.4.2
+pkgrel=1
+pkgdesc="A tiny command line utility"
+arch=('x86_64')
+url="https://example.com/my-tool"
+license=('MIT')
+source=("$pkgname-$pkgver.tar.gz")
+depends=('glibc')
+build() {
+    cd "$srcdir/$pkgname-$pkgver"
+    make PREFIX=/usr
+}
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    make DESTDIR="$pkgdir" install
+}

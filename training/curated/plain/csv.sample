@@ -1,0 +1,5 @@
+name,role,score,active
+Ada,engineer,98,true
+Grace,architect,95,true
+Linus,maintainer,92,false
+Margaret,lead,99,true

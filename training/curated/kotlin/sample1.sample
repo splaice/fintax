@@ -1,0 +1,13 @@
+package com.example.app
+
+data class Task(val id: Int, val title: String, val done: Boolean = false)
+
+class TaskStore {
+    private val tasks = mutableListOf<Task>()
+
+    fun add(task: Task) {
+        tasks += task
+    }
+
+    fun pending(): List<Task> = tasks.filter { !it.done }
+}

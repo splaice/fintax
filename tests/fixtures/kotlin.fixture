@@ -1,0 +1,9 @@
+package demo
+
+sealed interface Result {
+    data class Ok(val value: String) : Result
+    data class Error(val message: String) : Result
+}
+
+fun parse(input: String): Result =
+    if (input.isBlank()) Result.Error("empty") else Result.Ok(input.trim())

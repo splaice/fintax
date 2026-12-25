@@ -1,0 +1,13 @@
+TARGET := app
+SOURCES := $(wildcard src/*.c)
+OBJECTS := $(SOURCES:.c=.o)
+
+all: $(TARGET)
+
+$(TARGET): $(OBJECTS)
+	$(CC) -o $@ $(OBJECTS)
+
+clean:
+	rm -f $(OBJECTS) $(TARGET)
+
+.PHONY: all clean

@@ -1,0 +1,585 @@
+namespace fintax
+
+pub const BUCKETS: u64 = 65_536
+pub const STRUCT_BUCKETS: u64 = 16_384
+pub const LEX_BUCKETS: u64 = 49_152
+pub const MAX_SAMPLE: u64 = 8192
+
+const TAG_LINE_START: u8 = 94
+const TAG_LINE_BIGRAM: u8 = 76
+const TAG_LINE_END: u8 = 69
+const TAG_LINE_SHAPE: u8 = 82
+const TAG_LINE_LENGTH: u8 = 83
+const TAG_TRIGRAM: u8 = 84
+const TAG_INDENT: u8 = 73
+const TAG_CASE_SHAPE: u8 = 67
+const TAG_UNIGRAM: u8 = 117
+const TAG_BIGRAM: u8 = 98
+const DELIMITER: u8 = 0xff
+
+@inline(always)
+fn hash_start(tag: u8) -> u32 {
+    let h = 2_166_136_261u32 ^ tag.to_u32()
+    h.wrapping_mul(16_777_619u32)
+}
+
+@inline(always)
+fn hash_byte(h: u32, byte: u8) -> u32 {
+    let out = h ^ byte.to_u32()
+    out.wrapping_mul(16_777_619u32)
+}
+
+@inline(always)
+fn hash_append(h: u32, bytes: [u8]) -> u32 {
+    let out = h
+    for byte in bytes {
+        out = hash_byte(out, byte)
+    }
+    out
+}
+
+@inline(always)
+fn fmix32(h: u32) -> u32 {
+    let x = h ^ (h >> 16)
+    let x = x.wrapping_mul(0x85eb_ca6bu32)
+    let x = x ^ (x >> 13)
+    let x = x.wrapping_mul(0xc2b2_ae35u32)
+    x ^ (x >> 16)
+}
+
+@inline(always)
+fn cmp_bytes_str(bytes: [u8], s: str) -> std.Ordering {
+    let blen = bytes.len()
+    let slen = s.len()
+    let min_len = if blen < slen { blen } else { slen }
+    let i = 0u64
+    while i < min_len {
+        let a = bytes[i]
+        let b = s.byte(i)
+        if a < b {
+            return .Less
+        }
+        if a > b {
+            return .Greater
+        }
+        i += 1
+    }
+    if blen < slen { .Less } else if blen > slen { .Greater } else { .Equal }
+}
+
+fn is_skeleton_keyword(lex: [u8]) -> bool {
+    let lo = 0u64
+    let hi = SKELETON_KEYWORDS.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match cmp_bytes_str(lex, SKELETON_KEYWORDS[mid]) {
+            .Equal => return true,
+            .Less => {
+                hi = mid
+            },
+            .Greater => {
+                lo = mid + 1
+            },
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct IdentClass {
+    shape_id: u8,
+    emit_raw: bool,
+}
+
+priv fn classify_ident(raw: [u8]) -> IdentClass {
+    let has_upper = false
+    let has_lower = false
+    let has_underscore = false
+    let upper_count = 0u64
+    let all_upper_or_us = true
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+            upper_count += 1
+        } else if b >= 'a' && b <= 'z' {
+            has_lower = true
+            all_upper_or_us = false
+        } else if b == '_' {
+            has_underscore = true
+        } else {
+            all_upper_or_us = false
+        }
+    }
+    let len = raw.len()
+    if len >= 2 && all_upper_or_us && upper_count >= 2 {
+        return IdentClass { shape_id: 1, emit_raw: true }
+    }
+    if len > 0 && raw[0] >= 'A' && raw[0] <= 'Z' && has_lower && !has_underscore {
+        return IdentClass { shape_id: 2, emit_raw: true }
+    }
+    if len > 0 && raw[0] >= 'a' && raw[0] <= 'z' && has_upper && !has_underscore {
+        return IdentClass { shape_id: 3, emit_raw: false }
+    }
+    if len > 0 && has_underscore && has_lower && !has_upper && raw[0] != '_' && raw[len - 1] != '_' {
+        return IdentClass { shape_id: 4, emit_raw: false }
+    }
+    IdentClass { shape_id: 0, emit_raw: false }
+}
+
+@inline(always)
+fn is_interp_sigil(b0: u8, b1: u8) -> bool {
+    (b0 == '$' && b1 == '{')
+        || (b0 == '#' && b1 == '{')
+        || (b0 == '%' && b1 == '{')
+        || (b0 == '{' && b1 == '}')
+}
+
+@inline(always)
+fn is_op4(line: [u8], i: u64) -> bool {
+    i + 4 <= line.len()
+        && line[i] == '<'
+        && line[i + 1] == '!'
+        && line[i + 2] == '-'
+        && line[i + 3] == '-'
+}
+
+@inline(always)
+fn is_op3(line: [u8], i: u64) -> bool {
+    if i + 3 > line.len() {
+        return false
+    }
+    let b0 = line[i]
+    let b1 = line[i + 1]
+    let b2 = line[i + 2]
+    (b0 == '=' && b1 == '=' && b2 == '=')
+        || (b0 == '!' && b1 == '=' && b2 == '=')
+        || (b0 == '.' && b1 == '.' && (b2 == '.' || b2 == '='))
+        || (b0 == '#' && b1 == '!' && b2 == '[')
+        || (b0 == '-' && b1 == '-' && b2 == '>')
+}
+
+@inline(always)
+fn is_op2(line: [u8], i: u64) -> bool {
+    if i + 2 > line.len() {
+        return false
+    }
+    let b0 = line[i]
+    let b1 = line[i + 1]
+    match b0 {
+        ':' => b1 == ':' || b1 == '=',
+        '-' => b1 == '>' || b1 == '=' || b1 == '-',
+        '=' => b1 == '>' || b1 == '=',
+        '!' => b1 == '=',
+        '<' => b1 == '=' || b1 == '<' || b1 == '?',
+        '>' => b1 == '=' || b1 == '>',
+        '&' => b1 == '&',
+        '|' => b1 == '|' || b1 == '>',
+        '?' => b1 == '.' || b1 == '?' || b1 == '>',
+        '+' => b1 == '=',
+        '#' => b1 == '[',
+        '/' => b1 == '/' || b1 == '*',
+        '*' => b1 == '/',
+        _ => false,
+    }
+}
+
+pub struct FeatureScratch {
+    pub raw_counts: Vec<i32>,
+    pub seen: Vec<u8>,
+    pub touched: Vec<u16>,
+    pub values: Vec<f64>,
+    pub raw_events: u64,
+    priv prev_lex: Vec<u8>,
+    priv has_prev: bool,
+    priv prev_skel: Vec<u8>,
+    priv has_prev_skel: bool,
+    priv prev2_skel: Vec<u8>,
+    priv has_prev2_skel: bool,
+    priv line_first: Vec<u8>,
+    priv line_last: Vec<u8>,
+    priv line_count: u32,
+}
+
+pub fn feature_scratch_new() -> FeatureScratch {
+    FeatureScratch {
+        raw_counts: Vec.filled(BUCKETS, 0i32),
+        seen: Vec.filled(BUCKETS, 0u8),
+        touched: Vec.with_capacity(512),
+        values: Vec.filled(BUCKETS, 0.0f64),
+        raw_events: 0,
+        prev_lex: Vec.with_capacity(32),
+        has_prev: false,
+        prev_skel: Vec.with_capacity(32),
+        has_prev_skel: false,
+        prev2_skel: Vec.with_capacity(32),
+        has_prev2_skel: false,
+        line_first: Vec.with_capacity(32),
+        line_last: Vec.with_capacity(32),
+        line_count: 0,
+    }
+}
+
+pub fn feature_scratch_clear(mut s: FeatureScratch) {
+    for item in s.touched {
+        let b = item.to_u64()
+        s.raw_counts[b] = 0
+        s.seen[b] = 0
+        s.values[b] = 0.0
+    }
+    s.touched.clear()
+    s.raw_events = 0
+    s.prev_lex.clear()
+    s.has_prev = false
+    s.prev_skel.clear()
+    s.has_prev_skel = false
+    s.prev2_skel.clear()
+    s.has_prev2_skel = false
+    s.line_first.clear()
+    s.line_last.clear()
+    s.line_count = 0
+}
+
+@inline(always)
+priv fn add_signed_bucket(mut s: FeatureScratch, h_raw: u32, is_struct: bool) {
+    let h = fmix32(h_raw)
+    let sign: i32 = if (h >> 31) == 0 { 1 } else { -1 }
+    let bucket: u64 = if is_struct {
+        (h & 0x3fffu32).to_u64()
+    } else {
+        STRUCT_BUCKETS + (h.to_u64() % LEX_BUCKETS)
+    }
+    if s.seen[bucket] == 0 {
+        s.seen[bucket] = 1
+        s.touched.push(bucket.to_u16())
+    }
+    s.raw_counts[bucket] = s.raw_counts[bucket] + sign
+    s.raw_events += 1
+}
+
+priv fn emit_token(mut s: FeatureScratch, lex: [u8], skel: [u8]) {
+    if s.line_count == 0 {
+        s.line_first.clear()
+        s.line_first.push_bytes(lex)
+        s.line_last.clear()
+        s.line_last.push_bytes(lex)
+        s.line_count = 1
+        let h = hash_append(hash_start(TAG_LINE_START), lex)
+        add_signed_bucket(mut s, h, true)
+    } else {
+        s.line_count = s.line_count + 1
+        s.line_last.clear()
+        s.line_last.push_bytes(lex)
+        if s.line_count == 2 {
+            let h = hash_append(hash_start(TAG_LINE_BIGRAM), s.line_first)
+            let h = hash_byte(h, DELIMITER)
+            let h = hash_append(h, lex)
+            add_signed_bucket(mut s, h, true)
+        }
+    }
+    let h_uni = hash_append(hash_start(TAG_UNIGRAM), lex)
+    add_signed_bucket(mut s, h_uni, false)
+    if s.has_prev {
+        let h = hash_append(hash_start(TAG_BIGRAM), s.prev_lex)
+        let h = hash_byte(h, DELIMITER)
+        let h = hash_append(h, lex)
+        add_signed_bucket(mut s, h, false)
+    }
+    if s.has_prev2_skel && s.has_prev_skel {
+        let h = hash_append(hash_start(TAG_TRIGRAM), s.prev2_skel)
+        let h = hash_byte(h, DELIMITER)
+        let h = hash_append(h, s.prev_skel)
+        let h = hash_byte(h, DELIMITER)
+        let h = hash_append(h, skel)
+        add_signed_bucket(mut s, h, true)
+    }
+    s.prev2_skel.clear()
+    if s.has_prev_skel {
+        let prev_skel_copy = s.prev_skel.clone()
+        s.prev2_skel.push_bytes(prev_skel_copy)
+        s.has_prev2_skel = true
+    }
+    s.prev_skel.clear()
+    s.prev_skel.push_bytes(skel)
+    s.has_prev_skel = true
+    s.prev_lex.clear()
+    s.prev_lex.push_bytes(lex)
+    s.has_prev = true
+}
+
+priv fn finalize_line(mut s: FeatureScratch) {
+    if s.line_count == 0 {
+        return
+    }
+    let h_end = hash_append(hash_start(TAG_LINE_END), s.line_last)
+    add_signed_bucket(mut s, h_end, true)
+    let h_shape = hash_append(hash_start(TAG_LINE_SHAPE), s.line_first)
+    let h_shape = hash_byte(h_shape, DELIMITER)
+    let h_shape = hash_append(h_shape, s.line_last)
+    add_signed_bucket(mut s, h_shape, true)
+    let length_bucket: u8 = if s.line_count <= 1 {
+        1
+    } else if s.line_count == 2 {
+        2
+    } else if s.line_count == 3 {
+        3
+    } else if s.line_count <= 6 {
+        4
+    } else if s.line_count <= 10 {
+        5
+    } else {
+        6
+    }
+    let h_len = hash_byte(hash_start(TAG_LINE_LENGTH), length_bucket)
+    add_signed_bucket(mut s, h_len, true)
+}
+
+pub fn extract_features_into(
+    data: [u8],
+    mut s: FeatureScratch,
+    mut lower_buf: Vec<u8>,
+) -> (f64, u64) {
+    let limit = data.len()
+    if limit > MAX_SAMPLE {
+        limit = MAX_SAMPLE
+    }
+    let sample = data[..limit]
+    let sample_len = sample.len()
+
+    let prev_nonblank_indent = 0u64
+    let prev_nonblank_ended_colon = false
+
+    let pos = 0u64
+    while pos < sample_len {
+        let nl = std.bytes.find_byte(sample, pos, sample_len, '\n')
+        let line = sample[pos..nl]
+        pos = if nl < sample_len { nl + 1 } else { sample_len }
+        let line_len = line.len()
+
+        let trim_end = line_len
+        while trim_end > 0 {
+            let tb = line[trim_end - 1]
+            if tb == ' ' || tb == '\t' || tb == '\r' {
+                trim_end -= 1
+            } else {
+                break
+            }
+        }
+        let ws_end = 0u64
+        let has_tab = false
+        let indent_cols = 0u64
+        let indent_kind: u8 = 0
+        if trim_end > 0 {
+            while ws_end < trim_end {
+                let wb = line[ws_end]
+                if wb == '\t' {
+                    has_tab = true
+                    indent_cols += 4
+                    ws_end += 1
+                } else if wb == ' ' {
+                    indent_cols += 1
+                    ws_end += 1
+                } else {
+                    break
+                }
+            }
+            if ws_end == 0 {
+                indent_kind = 1
+            } else if has_tab {
+                indent_kind = 2
+            } else if ws_end % 4 == 0 {
+                indent_kind = 3
+            } else if ws_end % 4 == 2 {
+                indent_kind = 4
+            } else {
+                indent_kind = 5
+            }
+        }
+
+        s.line_first.clear()
+        s.line_last.clear()
+        s.line_count = 0
+        let in_string: u8 = 0
+        let index = 0u64
+
+        while index < line_len {
+            let b = line[index]
+            if in_string != 0 {
+                if b == '\\' {
+                    index += if index + 1 < line_len { 2 } else { 1 }
+                    continue
+                }
+                if b == in_string {
+                    in_string = 0
+                    index += 1
+                    continue
+                }
+                if index + 1 < line_len && is_interp_sigil(b, line[index + 1]) {
+                    let sigil = line[index..index + 2]
+                    emit_token(mut s, sigil, sigil)
+                    index += 2
+                    continue
+                }
+                index += 1
+                continue
+            }
+
+            if b == ' ' || b == '\t' || b == '\r' || b >= 128 {
+                index += 1
+                continue
+            }
+            if b == '"' {
+                in_string = '"'
+                emit_token(mut s, b"$str", b"$str")
+                index += 1
+                continue
+            }
+            if b == '\'' {
+                let prev_ident = index > 0 && (is_ascii_alnum(line[index - 1]) || line[index - 1] == '_')
+                if !prev_ident {
+                    in_string = '\''
+                    emit_token(mut s, b"$str", b"$str")
+                } else {
+                    emit_token(mut s, b"'", b"'")
+                }
+                index += 1
+                continue
+            }
+            if is_ascii_alpha(b) || b == '_' {
+                let end = index + 1
+                while end < line_len && (is_ascii_alnum(line[end]) || line[end] == '_') {
+                    end += 1
+                }
+                let raw = line[index..end]
+                lower_buf.clear()
+                for rb in raw {
+                    lower_buf.push(ascii_lower_byte(rb))
+                }
+                let cls = classify_ident(raw)
+                if cls.emit_raw {
+                    let h_raw = hash_append(hash_start(TAG_CASE_SHAPE), raw)
+                    add_signed_bucket(mut s, h_raw, true)
+                }
+                if cls.shape_id != 0 {
+                    let h_sty = match cls.shape_id {
+                        1 => hash_append(hash_start(TAG_CASE_SHAPE), b"$sty_upper"),
+                        2 => hash_append(hash_start(TAG_CASE_SHAPE), b"$sty_pascal"),
+                        3 => hash_append(hash_start(TAG_CASE_SHAPE), b"$sty_camel"),
+                        _ => hash_append(hash_start(TAG_CASE_SHAPE), b"$sty_snake"),
+                    }
+                    add_signed_bucket(mut s, h_sty, true)
+                }
+                if is_skeleton_keyword(lower_buf) {
+                    emit_token(mut s, lower_buf, lower_buf)
+                } else {
+                    let shape = match cls.shape_id {
+                        1 => b"$u",
+                        2 => b"$p",
+                        3 => b"$c",
+                        4 => b"$s",
+                        _ => b"$l",
+                    }
+                    emit_token(mut s, lower_buf, shape)
+                }
+                index = end
+                continue
+            }
+            if is_ascii_digit(b) {
+                let end = index + 1
+                while end < line_len && (is_ascii_alnum(line[end]) || line[end] == '.' || line[end] == '_') {
+                    end += 1
+                }
+                emit_token(mut s, b"0", b"0")
+                index = end
+                continue
+            }
+            if is_op4(line, index) {
+                let op = line[index..index + 4]
+                emit_token(mut s, op, op)
+                index += 4
+                continue
+            }
+            if is_op3(line, index) {
+                let op = line[index..index + 3]
+                emit_token(mut s, op, op)
+                index += 3
+                continue
+            }
+            if is_op2(line, index) {
+                let op = line[index..index + 2]
+                emit_token(mut s, op, op)
+                index += 2
+                continue
+            }
+            let op = line[index..index + 1]
+            emit_token(mut s, op, op)
+            index += 1
+        }
+
+        if s.line_count > 0 && indent_kind != 0 {
+            let h_ind = match indent_kind {
+                1 => hash_append(hash_start(TAG_INDENT), b"col0"),
+                2 => hash_append(hash_start(TAG_INDENT), b"tab"),
+                3 => hash_append(hash_start(TAG_INDENT), b"sp4"),
+                4 => hash_append(hash_start(TAG_INDENT), b"sp2"),
+                _ => hash_append(hash_start(TAG_INDENT), b"sp_odd"),
+            }
+            add_signed_bucket(mut s, h_ind, true)
+            if prev_nonblank_ended_colon && indent_cols > prev_nonblank_indent {
+                let h_ci = hash_append(hash_start(TAG_INDENT), b"colon_indent")
+                add_signed_bucket(mut s, h_ci, true)
+            }
+            prev_nonblank_indent = indent_cols
+            prev_nonblank_ended_colon = line[trim_end - 1] == ':'
+        }
+
+        finalize_line(mut s)
+    }
+
+    let norm_sq = 0.0f64
+    for item in s.touched {
+        let b = item.to_u64()
+        let count = s.raw_counts[b]
+        if count == 0 {
+            s.values[b] = 0.0
+            continue
+        }
+        let abs_c: f64 = if count > 0 { count.to_f64() } else { (0i32 - count).to_f64() }
+        let mag = 1.0 + std.f64.log2(abs_c)
+        let v = if count > 0 { mag } else { -mag }
+        s.values[b] = v
+        norm_sq += v * v
+    }
+    if norm_sq <= 0.0 {
+        return (0.0, s.raw_events)
+    }
+    let l2_norm = std.f64.sqrt(norm_sq)
+    for item in s.touched {
+        let b = item.to_u64()
+        if s.raw_counts[b] != 0 {
+            s.values[b] = s.values[b] / l2_norm
+        }
+    }
+    (l2_norm, s.raw_events)
+}
+
+pub fn extract_features_with_norm(data: [u8]) -> (Vec<(u16, f64)>, f64) {
+    let s = feature_scratch_new()
+    let lower_buf: Vec<u8> = Vec.with_capacity(64)
+    let stats = extract_features_into(data, mut s, mut lower_buf)
+    let l2_norm = stats.0
+    if l2_norm <= 0.0 {
+        return (Vec.new(), 0.0)
+    }
+    let result: Vec<(u16, f64)> = Vec.with_capacity(s.touched.len())
+    for item in s.touched {
+        let b = item.to_u64()
+        if s.raw_counts[b] != 0 {
+            result.push((item, s.values[b]))
+        }
+    }
+    (result, l2_norm)
+}
+
+pub fn extract_features(data: [u8]) -> Vec<(u16, f64)> {
+    extract_features_with_norm(data).0
+}

@@ -1,0 +1,13 @@
+[user]
+    name = Sam Example
+    email = sam@example.com
+[core]
+    editor = vim
+    autocrlf = input
+[alias]
+    st = status --short
+    lg = log --oneline --graph --decorate
+[init]
+    defaultBranch = main
+[pull]
+    rebase = true

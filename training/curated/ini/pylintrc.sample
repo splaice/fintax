@@ -1,0 +1,10 @@
+[MASTER]
+jobs=4
+persistent=yes
+
+[MESSAGES CONTROL]
+disable=missing-docstring,too-few-public-methods
+
+[FORMAT]
+max-line-length=100
+indent-string='    '

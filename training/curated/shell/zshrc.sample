@@ -1,0 +1,9 @@
+#!/usr/bin/env zsh
+setopt autocd extendedglob
+export LANG=en_US.UTF-8
+bindkey -e
+autoload -Uz compinit && compinit
+for file in "$HOME/.zsh_aliases"(N); do
+    source "$file"
+done
+PROMPT='%n@%m %~ %# '

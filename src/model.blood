@@ -1,0 +1,76 @@
+namespace fintax
+
+pub const CLASS_COUNT: u64 = 25
+
+pub fn model_info() -> (u64, u64, u32) {
+    (MODEL_BUCKETS, MODEL_CLASSES, MODEL_FLAGS)
+}
+
+priv fn model_magic_ok() -> bool {
+    MODEL_MAGIC[0] == 'F'
+        && MODEL_MAGIC[1] == 'T'
+        && MODEL_MAGIC[2] == 'X'
+        && MODEL_MAGIC[3] == '3'
+}
+
+pub fn class_scores_f64(features: [(u16, f64)]) -> Vec<f64> {
+    let totals: [f64; 25] = [0.0; 25]
+    compute_scores(features, mut totals)
+    let scores = Vec.with_capacity(MODEL_CLASSES)
+    let class = 0u64
+    while class < MODEL_CLASSES {
+        scores.push(totals[class])
+        class += 1
+    }
+    scores
+}
+
+pub fn class_scores(features: [(u16, f64)]) -> Vec<f32> {
+    let totals: [f64; 25] = [0.0; 25]
+    compute_scores(features, mut totals)
+    let scores = Vec.with_capacity(MODEL_CLASSES)
+    let class = 0u64
+    while class < MODEL_CLASSES {
+        scores.push(totals[class].to_f32())
+        class += 1
+    }
+    scores
+}
+
+pub fn softmax(scores: [f32]) -> Vec<f32> {
+    if scores.len() == 0 {
+        return Vec.new()
+    }
+    let maximum = scores[0]
+    for score in scores {
+        if score > maximum {
+            maximum = score
+        }
+    }
+    let exps = Vec.with_capacity(scores.len())
+    let sum = 0.0f32
+    for score in scores {
+        let value = std.f32.exp(score - maximum)
+        exps.push(value)
+        sum += value
+    }
+    if sum <= 0.0f32 {
+        let zeros = Vec.with_capacity(scores.len())
+        for _ in 0..scores.len() {
+            zeros.push(0.0f32)
+        }
+        return zeros
+    }
+    let out = Vec.with_capacity(scores.len())
+    for value in exps {
+        out.push(value / sum)
+    }
+    out
+}
+
+pub fn language_from_index(index: u64) -> Language {
+    if index < LANGUAGE_ALL.len() {
+        return LANGUAGE_ALL[index]
+    }
+    .Plain
+}

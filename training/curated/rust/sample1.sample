@@ -1,0 +1,15 @@
+use std::collections::HashMap;
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub name: String,
+    pub score: u32,
+}
+
+pub fn rank(entries: &[Entry]) -> Vec<&Entry> {
+    let mut by_score: HashMap<&str, u32> = HashMap::new();
+    for entry in entries {
+        by_score.insert(entry.name.as_str(), entry.score);
+    }
+    entries.iter().filter(|e| e.score > 50).collect()
+}

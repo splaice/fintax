@@ -1,0 +1,54 @@
+namespace fintax
+
+pub const INSUFFICIENT_CONFIDENCE_CAP: f32 = 0.5
+
+pub const RULE_FILENAME_STRONG: f32 = 0.9
+pub const RULE_FILENAME_EXTENSION: f32 = 0.8
+pub const RULE_SHEBANG: f32 = 0.95
+pub const RULE_MODELINE: f32 = 0.9
+pub const RULE_MARKDOWN_FENCE: f32 = 0.9
+pub const RULE_HTML_EMBED: f32 = 0.9
+pub const RULE_PROSE: f32 = 0.85
+pub const RULE_SEGMENT_HINT: f32 = 0.9
+
+pub const TEMPERATURE_OUTER: f32 = 0.82
+pub const TEMPERATURE_CODE: f32 = 1.07
+pub const TEMPERATURE_COMMENT: f32 = 0.83
+pub const TEMPERATURE_STRING: f32 = 1.27
+
+pub fn temperature(kind: SegmentKind) -> f32 {
+    match kind {
+        .Outer => TEMPERATURE_OUTER,
+        .Code => TEMPERATURE_CODE,
+        .Comment => TEMPERATURE_COMMENT,
+        .String => TEMPERATURE_STRING,
+    }
+}
+
+pub fn calibrated_softmax(scores: [f32], temperature: f32) -> Vec<f32> {
+    let scale = 1.0
+    if temperature > 0.0 {
+        scale = 1.0 / temperature
+    }
+    let scaled = Vec.with_capacity(scores.len())
+    for score in scores {
+        scaled.push(score * scale)
+    }
+    softmax(scaled)
+}
+
+pub fn combine_probabilities(model_probability: f32, rule_probability: f32) -> f32 {
+    let m = std.f32.clamp(model_probability, 0.0, 1.0)
+    let r = std.f32.clamp(rule_probability, 0.0, 1.0)
+    return std.f32.fma(1.0 - m, -(1.0 - r), 1.0)
+}
+
+pub fn add_rule(mut rule_probabilities: [f32], language: Language, probability: f32) {
+    let index = language_index(language)
+    if index < rule_probabilities.len() {
+        rule_probabilities[index] = combine_probabilities(
+            rule_probabilities[index],
+            probability,
+        )
+    }
+}

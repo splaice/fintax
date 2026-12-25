@@ -1,0 +1,13 @@
+local json = require("json")
+
+local function load_config(path)
+    local file = assert(io.open(path, "r"))
+    local text = file:read("*a")
+    file:close()
+    return json.decode(text)
+end
+
+local config = load_config("config.json")
+for key, value in pairs(config) do
+    print(key .. " = " .. tostring(value))
+end

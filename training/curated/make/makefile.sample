@@ -1,0 +1,23 @@
+CC ?= cc
+CFLAGS ?= -O2 -Wall -Wextra
+PREFIX ?= /usr/local
+
+SRC := $(wildcard src/*.c)
+OBJ := $(SRC:.c=.o)
+BIN := build/app
+
+.PHONY: all clean install
+all: $(BIN)
+
+$(BIN): $(OBJ)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $^
+
+%.o: %.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+clean:
+	rm -rf build
+
+install: $(BIN)
+	install -m 755 $(BIN) $(DESTDIR)$(PREFIX)/bin/app

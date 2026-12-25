@@ -1,0 +1,6 @@
+# Application environment
+APP_ENV=production
+HTTP_PORT=8080
+DATABASE_URL=postgres://user:pass@localhost/app
+FEATURE_FLAGS=search,export
+LOG_LEVEL=info

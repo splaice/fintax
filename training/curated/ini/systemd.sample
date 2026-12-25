@@ -1,0 +1,15 @@
+[Unit]
+Description=Example background worker
+After=network.target
+
+[Service]
+Type=simple
+User=worker
+WorkingDirectory=/srv/worker
+ExecStart=/usr/bin/worker --config /etc/worker.conf
+Restart=on-failure
+RestartSec=5
+Environment=LOG_LEVEL=info
+
+[Install]
+WantedBy=multi-user.target

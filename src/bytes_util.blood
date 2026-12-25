@@ -1,0 +1,152 @@
+namespace fintax
+
+@inline(always)
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+@inline(always)
+pub fn is_ascii_alpha(b: u8) -> bool {
+    std.text.is_ascii_alpha(b)
+}
+
+@inline(always)
+pub fn is_ascii_digit(b: u8) -> bool {
+    std.text.is_ascii_digit(b)
+}
+
+@inline(always)
+pub fn is_ascii_alnum(b: u8) -> bool {
+    std.text.is_ascii_alnum(b)
+}
+
+@inline(always)
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn ascii_lower_bytes(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        out.push(ascii_lower_byte(b))
+    }
+    out
+}
+
+pub fn trim_start_ascii(bytes: [u8]) -> [u8] from { bytes } {
+    let start = 0
+    while start < bytes.len() && is_ascii_ws(bytes[start]) {
+        start += 1
+    }
+    bytes[start..]
+}
+
+pub fn trim_end_ascii(bytes: [u8]) -> [u8] from { bytes } {
+    let end = bytes.len()
+    while end > 0 && is_ascii_ws(bytes[end - 1]) {
+        end -= 1
+    }
+    bytes[..end]
+}
+
+pub fn trim_ascii(bytes: [u8]) -> [u8] from { bytes } {
+    let start = 0
+    while start < bytes.len() && is_ascii_ws(bytes[start]) {
+        start += 1
+    }
+    let end = bytes.len()
+    while end > start && is_ascii_ws(bytes[end - 1]) {
+        end -= 1
+    }
+    bytes[start..end]
+}
+
+pub fn find_bytes(haystack: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0 || haystack.len() < needle.len() {
+        return .None
+    }
+    let at = std.bytes.find(haystack, 0, haystack.len(), needle)
+    if at < haystack.len() { .Some(at) } else { .None }
+}
+
+pub fn find_ignore_case(haystack: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0 || haystack.len() < needle.len() {
+        return .None
+    }
+    let limit = haystack.len() - needle.len()
+    let i = 0
+    while i <= limit {
+        let matched = true
+        let j = 0
+        while j < needle.len() {
+            if ascii_lower_byte(haystack[i + j]) != ascii_lower_byte(needle[j]) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn contains_byte(haystack: [u8], needle: u8) -> bool {
+    for b in haystack {
+        if b == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn bytes_equal_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn bytes_ends_with(haystack: [u8], suffix: [u8]) -> bool {
+    if haystack.len() < suffix.len() {
+        return false
+    }
+    let start = haystack.len() - suffix.len()
+    return bytes_equal(haystack[start..], suffix)
+}
+
+pub fn bytes_starts_with(haystack: [u8], prefix: [u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false
+    }
+    return bytes_equal(haystack[..prefix.len()], prefix)
+}
+
+pub fn count_byte(haystack: [u8], needle: u8) -> u64 {
+    let count = 0
+    for b in haystack {
+        if b == needle {
+            count += 1
+        }
+    }
+    count
+}

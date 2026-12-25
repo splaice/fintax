@@ -1,0 +1,17 @@
+:root {
+  --bg: #0f1115;
+  --accent: #d7ff3f;
+  --text: #f5f1e8;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}

@@ -1,0 +1,17 @@
+using System;
+using System.Linq;
+
+namespace Demo
+{
+    public record Order(int Id, string Customer, decimal Total);
+
+    public static class Reports
+    {
+        public static decimal Revenue(Order[] orders) => orders.Sum(order => order.Total);
+
+        public static string[] Customers(Order[] orders)
+        {
+            return orders.Select(order => order.Customer).Distinct().ToArray();
+        }
+    }
+}

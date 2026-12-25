@@ -1,0 +1,9 @@
+# Release notes
+
+## 1.4.0
+
+- Added YAML export
+- Fixed a crash on empty files
+- Improved `--json` output
+
+> Upgrade recommended for all users.

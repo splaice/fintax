@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project name="demo" default="build">
+  <property name="src.dir" value="src"/>
+  <target name="build" depends="clean">
+    <mkdir dir="build/classes"/>
+    <javac srcdir="${src.dir}" destdir="build/classes"/>
+  </target>
+</project>

@@ -1,0 +1,10 @@
+diff --git a/app.conf b/app.conf
+index 1234567..89abcde 100644
+--- a/app.conf
++++ b/app.conf
+@@ -1,4 +1,5 @@
+ name = demo
+-port = 8000
++port = 8080
+ debug = false
++workers = 2

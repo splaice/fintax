@@ -1,0 +1,10 @@
+; application settings
+[general]
+name = worker
+verbose = true
+log_file = /var/log/worker.log
+
+[network]
+host = 127.0.0.1
+port = 9000
+retries = 3

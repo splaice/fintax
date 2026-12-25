@@ -1,0 +1,15 @@
+package parser
+
+import "strings"
+
+func SplitLines(input string) []string {
+    lines := strings.Split(input, "\n")
+    out := make([]string, 0, len(lines))
+    for _, line := range lines {
+        trimmed := strings.TrimSpace(line)
+        if trimmed != "" {
+            out = append(out, trimmed)
+        }
+    }
+    return out
+}

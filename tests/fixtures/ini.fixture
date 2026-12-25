@@ -1,0 +1,9 @@
+[server]
+bind = 127.0.0.1:9000
+workers = 4
+timeout = 30
+
+[cache]
+enabled = true
+backend = memory
+size_mb = 256

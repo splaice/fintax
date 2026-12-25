@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "tasks": [
+    {"id": "build", "command": "cargo build", "timeout": 120},
+    {"id": "test", "command": "cargo test", "timeout": 240}
+  ],
+  "env": {"RUST_LOG": "info"}
+}

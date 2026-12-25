@@ -1,0 +1,14 @@
+import Foundation
+
+final class Store {
+    private var values: [String: Int] = [:]
+
+    func increment(_ key: String, by amount: Int = 1) {
+        guard amount > 0 else { return }
+        values[key, default: 0] += amount
+    }
+
+    func value(for key: String) -> Int? {
+        return values[key]
+    }
+}

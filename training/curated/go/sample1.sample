@@ -1,0 +1,19 @@
+package main
+
+import (
+    "fmt"
+    "os"
+)
+
+type Config struct {
+    Name string
+    Port int
+}
+
+func main() {
+    cfg := Config{Name: "server", Port: 8080}
+    if len(os.Args) > 1 {
+        fmt.Println("argument:", os.Args[1])
+    }
+    fmt.Printf("%s listening on %d\n", cfg.Name, cfg.Port)
+}

@@ -1,0 +1,23 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct item {
+    char name[64];
+    int count;
+};
+
+int compare_items(const void *a, const void *b) {
+    const struct item *left = a;
+    const struct item *right = b;
+    return strcmp(left->name, right->name);
+}
+
+int main(int argc, char **argv) {
+    struct item items[3] = {{"apple", 2}, {"pear", 5}, {"fig", 1}};
+    qsort(items, 3, sizeof(items[0]), compare_items);
+    for (int i = 0; i < 3; i++) {
+        printf("%s: %d\n", items[i].name, items[i].count);
+    }
+    return 0;
+}

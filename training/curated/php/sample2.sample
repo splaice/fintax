@@ -1,0 +1,16 @@
+<?php
+
+function format_price(float $amount, string $currency = 'USD'): string
+{
+    $formatted = number_format($amount, 2);
+    return match ($currency) {
+        'USD' => '$' . $formatted,
+        'EUR' => '€' . $formatted,
+        default => $formatted . ' ' . $currency,
+    };
+}
+
+$prices = [19.99, 42.5, 0.75];
+foreach ($prices as $price) {
+    echo format_price($price) . PHP_EOL;
+}

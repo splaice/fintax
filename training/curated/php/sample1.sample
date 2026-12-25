@@ -1,0 +1,17 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Services;
+
+final class PriceCalculator
+{
+    public function __construct(private float $taxRate = 0.2) {}
+
+    public function total(float $subtotal): float
+    {
+        if ($subtotal < 0) {
+            throw new \InvalidArgumentException("subtotal must be positive");
+        }
+        return $subtotal * (1 + $this->taxRate);
+    }
+}

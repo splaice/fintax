@@ -1,0 +1,10 @@
+{
+  "service": "billing",
+  "enabled": true,
+  "replicas": 2,
+  "limits": {
+    "cpu": "500m",
+    "memory": "256Mi"
+  },
+  "allowedHosts": ["billing.local", "payments.local"]
+}

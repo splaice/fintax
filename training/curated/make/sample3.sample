@@ -1,0 +1,7 @@
+.PHONY: build test clean
+build:
+\tcargo build --release
+test:
+\tcargo test
+clean:
+\tcargo clean

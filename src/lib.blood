@@ -1,0 +1,944 @@
+namespace fintax
+
+@derive(Copy, Eq)
+pub enum Language {
+    Plain,
+    Rust,
+    Python,
+    Javascript,
+    Go,
+    C,
+    Java,
+    Csharp,
+    Swift,
+    Kotlin,
+    Ruby,
+    Php,
+    Lua,
+    Sql,
+    Yaml,
+    Toml,
+    Markdown,
+    Shell,
+    Json,
+    Html,
+    Css,
+    Ini,
+    Make,
+    Docker,
+    Diff,
+}
+
+@derive(Copy, Eq)
+pub enum SegmentKind {
+    Outer,
+    Code,
+    Comment,
+    String,
+}
+
+pub const LANGUAGE_ALL: [Language; 25] = [
+    Language.Plain,
+    Language.Rust,
+    Language.Python,
+    Language.Javascript,
+    Language.Go,
+    Language.C,
+    Language.Java,
+    Language.Csharp,
+    Language.Swift,
+    Language.Kotlin,
+    Language.Ruby,
+    Language.Php,
+    Language.Lua,
+    Language.Sql,
+    Language.Yaml,
+    Language.Toml,
+    Language.Markdown,
+    Language.Shell,
+    Language.Json,
+    Language.Html,
+    Language.Css,
+    Language.Ini,
+    Language.Make,
+    Language.Docker,
+    Language.Diff,
+]
+
+pub fn language_index(language: Language) -> u64 {
+    match language {
+        .Plain => 0,
+        .Rust => 1,
+        .Python => 2,
+        .Javascript => 3,
+        .Go => 4,
+        .C => 5,
+        .Java => 6,
+        .Csharp => 7,
+        .Swift => 8,
+        .Kotlin => 9,
+        .Ruby => 10,
+        .Php => 11,
+        .Lua => 12,
+        .Sql => 13,
+        .Yaml => 14,
+        .Toml => 15,
+        .Markdown => 16,
+        .Shell => 17,
+        .Json => 18,
+        .Html => 19,
+        .Css => 20,
+        .Ini => 21,
+        .Make => 22,
+        .Docker => 23,
+        .Diff => 24,
+    }
+}
+
+pub const MIN_CONTENT_BYTES: u64 = 256
+
+pub struct Detection {
+    pub language: Language,
+    pub confidence: f32,
+    pub content_confidence: f32,
+    pub alternatives: Vec<(Language, f32)>,
+    pub sufficient_content: bool,
+}
+
+@derive(Copy)
+pub struct Segment {
+    pub start_line: u32,
+    pub end_line: u32,
+    pub kind: SegmentKind,
+    pub hint: Option<Language>,
+    pub language: Language,
+    pub confidence: f32,
+    pub content_confidence: f32,
+}
+
+pub struct Analysis {
+    pub detection: Detection,
+    pub segments: Vec<Segment>,
+}
+
+pub fn sufficient_content(bytes: [u8]) -> bool {
+    let count = 0u64
+    for byte in bytes {
+        if byte < 128 && !is_ascii_ws(byte) {
+            count += 1
+            if count >= MIN_CONTENT_BYTES {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn language_name(language: Language) -> str {
+    match language {
+        .Plain => "plain",
+        .Rust => "rust",
+        .Python => "python",
+        .Javascript => "javascript",
+        .Go => "go",
+        .C => "c",
+        .Java => "java",
+        .Csharp => "csharp",
+        .Swift => "swift",
+        .Kotlin => "kotlin",
+        .Ruby => "ruby",
+        .Php => "php",
+        .Lua => "lua",
+        .Sql => "sql",
+        .Yaml => "yaml",
+        .Toml => "toml",
+        .Markdown => "markdown",
+        .Shell => "shell",
+        .Json => "json",
+        .Html => "html",
+        .Css => "css",
+        .Ini => "ini",
+        .Make => "make",
+        .Docker => "docker",
+        .Diff => "diff",
+    }
+}
+
+fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn cmp_f32_desc(a: f32, b: f32) -> std.Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+const WINDOW_POOL_WEIGHT: f64 = 0.25
+const MIN_WINDOW_FEATURES: u64 = 6
+const MAX_CHUNKS: u64 = 5
+const CHUNK_SNAP_LIMIT: u64 = 512
+
+fn window_pool_scores(bytes: [u8]) -> Vec<f64> {
+    let limit = bytes.len()
+    if limit > MAX_SAMPLE {
+        limit = MAX_SAMPLE
+    }
+    let sample = bytes[..limit]
+    let non_blank: Vec<(u64, u64)> = Vec.new()
+    let start = 0u64
+    while start <= sample.len() {
+        let end = std.bytes.find_byte(sample, start, sample.len(), '\n')
+        let line = sample[start..end]
+        let blank = for byte in line {
+            if !is_ascii_ws(byte) {
+                break false
+            }
+        } else {
+            true
+        }
+        if !blank {
+            non_blank.push((start, end))
+        }
+        if end >= sample.len() {
+            break
+        }
+        start = end + 1
+    }
+    if non_blank.len() < 3 {
+        return Vec.filled(CLASS_COUNT, 0.0f64)
+    }
+    let scratch = feature_scratch_new()
+    let lower_buf: Vec<u8> = Vec.with_capacity(64)
+    let window_buf: Vec<u8> = Vec.with_capacity(512)
+    let top1: Vec<f64> = Vec.filled(CLASS_COUNT, std.f64.NEG_INFINITY)
+    let top2: Vec<f64> = Vec.filled(CLASS_COUNT, std.f64.NEG_INFINITY)
+    let totals: [f64; 25] = [0.0; 25]
+    let qualifying = 0u64
+    let window_count = non_blank.len() - 2
+    let w = 0u64
+    while w < window_count {
+        window_buf.clear()
+        let l0 = non_blank[w]
+        let l1 = non_blank[w + 1]
+        let l2 = non_blank[w + 2]
+        window_buf.push_bytes(sample[l0.0..l0.1])
+        window_buf.push('\n')
+        window_buf.push_bytes(sample[l1.0..l1.1])
+        window_buf.push('\n')
+        window_buf.push_bytes(sample[l2.0..l2.1])
+        let stats = extract_features_into(window_buf, mut scratch, mut lower_buf)
+        let l2_norm = stats.0
+        let raw_features = stats.1
+        if l2_norm > 0.0 && raw_features >= MIN_WINDOW_FEATURES {
+            compute_scores_dense(scratch.touched, scratch.values, mut totals)
+            let class = 0u64
+            while class < CLASS_COUNT {
+                let score = totals[class] - BIASES[class]
+                if score >= top1[class] {
+                    top2[class] = top1[class]
+                    top1[class] = score
+                } else if score > top2[class] {
+                    top2[class] = score
+                }
+                class += 1
+            }
+            qualifying += 1
+        }
+        feature_scratch_clear(mut scratch)
+        w += 1
+    }
+    if qualifying == 0 {
+        return Vec.filled(CLASS_COUNT, 0.0f64)
+    }
+    let pool: Vec<f64> = Vec.with_capacity(CLASS_COUNT)
+    let class = 0u64
+    while class < CLASS_COUNT {
+        if qualifying == 1 {
+            pool.push(top1[class])
+        } else {
+            pool.push((top1[class] + top2[class]) * 0.5)
+        }
+        class += 1
+    }
+    pool
+}
+
+fn is_ascii_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn is_valid_toml_number_or_date(v: [u8]) -> bool {
+    let n = v.len()
+    if n == 0 {
+        return false
+    }
+    // 0x / 0o / 0b prefixed integers
+    if n >= 3 && v[0] == '0' && (v[1] == 'x' || v[1] == 'o' || v[1] == 'b') {
+        let base = v[1]
+        let i = 2u64
+        while i < n {
+            let b = v[i]
+            let ok = if base == 'x' {
+                is_ascii_hex_digit(b) || b == '_'
+            } else if base == 'o' {
+                (b >= '0' && b <= '7') || b == '_'
+            } else {
+                b == '0' || b == '1' || b == '_'
+            }
+            if !ok {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    // RFC3339 local time HH:MM:SS...
+    if n >= 8
+        && is_ascii_digit(v[0])
+        && is_ascii_digit(v[1])
+        && v[2] == ':'
+        && is_ascii_digit(v[3])
+        && is_ascii_digit(v[4])
+        && v[5] == ':'
+        && is_ascii_digit(v[6])
+        && is_ascii_digit(v[7])
+    {
+        return true
+    }
+    // RFC3339 date YYYY-MM-DD...
+    if n >= 10
+        && is_ascii_digit(v[0])
+        && is_ascii_digit(v[1])
+        && is_ascii_digit(v[2])
+        && is_ascii_digit(v[3])
+        && v[4] == '-'
+        && is_ascii_digit(v[5])
+        && is_ascii_digit(v[6])
+        && v[7] == '-'
+        && is_ascii_digit(v[8])
+        && is_ascii_digit(v[9])
+    {
+        return true
+    }
+    // Decimal integer or float
+    let i = 0u64
+    if v[0] == '+' || v[0] == '-' {
+        i = 1
+    }
+    if i >= n || !is_ascii_digit(v[i]) {
+        return false
+    }
+    let seen_dot = false
+    let seen_exp = false
+    while i < n {
+        let b = v[i]
+        if is_ascii_digit(b) || b == '_' {
+            i += 1
+        } else if b == '.' && !seen_dot && !seen_exp {
+            seen_dot = true
+            i += 1
+            if i >= n || !is_ascii_digit(v[i]) {
+                return false
+            }
+        } else if (b == 'e' || b == 'E') && !seen_exp {
+            seen_exp = true
+            i += 1
+            if i < n && (v[i] == '+' || v[i] == '-') {
+                i += 1
+            }
+            if i >= n || !is_ascii_digit(v[i]) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn is_valid_toml_value(raw: [u8]) -> bool {
+    if raw.len() == 0 {
+        return true
+    }
+    let b0 = raw[0]
+    if b0 == '"' || b0 == '\'' || b0 == '[' || b0 == '{' {
+        return true
+    }
+    let hash = std.bytes.find_byte(raw, 0, raw.len(), '#')
+    let v = trim_end_ascii(raw[..hash])
+    if v.len() > 0 && v[v.len() - 1] == ',' {
+        v = trim_end_ascii(v[..v.len() - 1])
+    }
+    if v.len() == 0 {
+        return true
+    }
+    if bytes_equal(v, b"true")
+        || bytes_equal(v, b"false")
+        || bytes_equal(v, b"inf")
+        || bytes_equal(v, b"+inf")
+        || bytes_equal(v, b"-inf")
+        || bytes_equal(v, b"nan")
+        || bytes_equal(v, b"+nan")
+        || bytes_equal(v, b"-nan")
+    {
+        return true
+    }
+    is_valid_toml_number_or_date(v)
+}
+
+fn has_ini_bare_values(bytes: [u8]) -> bool {
+    let limit = bytes.len()
+    if limit > MAX_SAMPLE {
+        limit = MAX_SAMPLE
+    }
+    let sample = bytes[..limit]
+    let has_section = false
+    let bare_count = 0u64
+    let in_ml_dq = false
+    let in_ml_sq = false
+    let start = 0u64
+    while start <= sample.len() {
+        let end = std.bytes.find_byte(sample, start, sample.len(), '\n')
+        let s = trim_ascii(sample[start..end])
+        if in_ml_dq {
+            if find_bytes(s, b"\"\"\"") is .Some(_) {
+                in_ml_dq = false
+            }
+        } else if in_ml_sq {
+            if find_bytes(s, b"'''") is .Some(_) {
+                in_ml_sq = false
+            }
+        } else if s.len() > 0 && s[0] != '#' && s[0] != ';' {
+            if bytes_starts_with(s, b"\"\"\"") {
+                if s.len() < 6 || find_bytes(s[3..], b"\"\"\"") is .None {
+                    in_ml_dq = true
+                }
+            } else if bytes_starts_with(s, b"'''") {
+                if s.len() < 6 || find_bytes(s[3..], b"'''") is .None {
+                    in_ml_sq = true
+                }
+            } else if s.len() >= 3 && s[0] == '[' && s[s.len() - 1] == ']' && s[1] != '[' {
+                has_section = true
+            } else {
+                let eq = std.bytes.find_byte(s, 0, s.len(), '=')
+                if eq < s.len() {
+                    let k = trim_ascii(s[..eq])
+                    let v = trim_ascii(s[eq + 1..])
+                    if bytes_starts_with(v, b"\"\"\"") {
+                        if v.len() < 6 || find_bytes(v[3..], b"\"\"\"") is .None {
+                            in_ml_dq = true
+                        }
+                    } else if bytes_starts_with(v, b"'''") {
+                        if v.len() < 6 || find_bytes(v[3..], b"'''") is .None {
+                            in_ml_sq = true
+                        }
+                    } else if k.len() > 0 && v.len() > 0 {
+                        let bad_key = for kb in k {
+                            if kb == ' ' || kb == '\t' || kb == '"' || kb == '\''
+                                || kb == '[' || kb == ']' || kb == '{' || kb == '}'
+                                || kb == '(' || kb == ')'
+                            {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !bad_key && !is_valid_toml_value(v) {
+                            bare_count += 1
+                        }
+                    }
+                }
+            }
+        }
+        if end >= sample.len() {
+            break
+        }
+        start = end + 1
+    }
+    has_section && bare_count > 0
+}
+
+priv fn is_blank_bytes(bytes: [u8]) -> bool {
+    for byte in bytes {
+        if !is_ascii_ws(byte) {
+            return false
+        }
+    }
+    true
+}
+
+fn content_scores(bytes: [u8]) -> Vec<f32> {
+    if is_blank_bytes(bytes) {
+        return Vec.filled(CLASS_COUNT, 0.0f32)
+    }
+    let extracted = extract_features_with_norm(bytes)
+    let features = extracted.0
+    if features.len() == 0 {
+        return Vec.filled(CLASS_COUNT, 0.0f32)
+    }
+    let scores = class_scores_f64(features)
+    if WINDOW_POOL_WEIGHT > 0.0 {
+        let pool = window_pool_scores(bytes)
+        for index in 0..scores.len() {
+            scores[index] = scores[index] + WINDOW_POOL_WEIGHT * pool[index]
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(scores.len())
+    for score in scores {
+        out.push(score.to_f32())
+    }
+    out
+}
+
+pub fn chunked_content_scores(bytes: [u8]) -> Vec<f32> {
+    let len = bytes.len()
+    if len <= MAX_SAMPLE {
+        return content_scores(bytes)
+    }
+    let needed = (len + MAX_SAMPLE - 1) / MAX_SAMPLE
+    let chunk_count = std.num.min(MAX_CHUNKS, needed)
+    if chunk_count < 2 {
+        return content_scores(bytes)
+    }
+    let span = len - MAX_SAMPLE
+    let sums: Vec<f64> = Vec.filled(CLASS_COUNT, 0.0f64)
+    let used = 0u64
+    let k = 0u64
+    while k < chunk_count {
+        let raw_start = (k * span) / (chunk_count - 1)
+        let start = raw_start
+        if raw_start > 0 {
+            let snap_end = std.num.min(raw_start + CHUNK_SNAP_LIMIT, len)
+            let nl = std.bytes.find_byte(bytes, raw_start, snap_end, '\n')
+            if nl < snap_end && nl + 1 < len {
+                start = nl + 1
+            }
+        }
+        let end = std.num.min(start + MAX_SAMPLE, len)
+        let chunk = bytes[start..end]
+        if !is_blank_bytes(chunk) {
+            let scores = content_scores(chunk)
+            if scores.len() == CLASS_COUNT {
+                for c in 0..CLASS_COUNT {
+                    sums[c] = sums[c] + scores[c].to_f64()
+                }
+                used += 1
+            }
+        }
+        k += 1
+    }
+    if used == 0 {
+        return Vec.filled(CLASS_COUNT, 0.0f32)
+    }
+    let denom = used.to_f64()
+    let out: Vec<f32> = Vec.with_capacity(CLASS_COUNT)
+    for c in 0..CLASS_COUNT {
+        out.push((sums[c] / denom).to_f32())
+    }
+    out
+}
+
+pub struct ScoreSet {
+    pub raw: Vec<f32>,
+    pub decision: Vec<f32>,
+    pub rule_probabilities: Vec<f32>,
+}
+
+fn score_set_new(raw: Vec<f32>) -> ScoreSet {
+    let decision = raw.clone()
+    let stored = raw.clone()
+    let rule_probabilities: Vec<f32> = Vec.filled(CLASS_COUNT, 0.0f32)
+    ScoreSet {
+        raw: stored,
+        decision,
+        rule_probabilities,
+    }
+}
+
+fn score_set_add_rule(mut scores: ScoreSet, language: Language, bonus: f32, confidence: f32) {
+    let index = language_index(language)
+    if index < scores.decision.len() {
+        scores.decision[index] = scores.decision[index] + bonus
+    }
+    add_rule(mut scores.rule_probabilities, language, confidence)
+}
+
+priv fn clamp_runner_ups(mut probabilities: [f32], selected: u64, confidence: f32) {
+    let count = probabilities.len()
+    if count <= 1 {
+        return
+    }
+    let iter = 0u64
+    while iter < count {
+        let excess = 0.0f32
+        let free_count = 0u64
+        for index in 0..count {
+            if index == selected {
+                continue
+            }
+            if probabilities[index] > confidence {
+                excess += probabilities[index] - confidence
+                probabilities[index] = confidence
+            } else if probabilities[index] < confidence {
+                free_count += 1
+            }
+        }
+        if excess <= 0.0 || free_count == 0 {
+            break
+        }
+        let delta = excess / free_count.to_f32()
+        for index in 0..count {
+            if index == selected || probabilities[index] >= confidence {
+                continue
+            }
+            probabilities[index] = probabilities[index] + delta
+        }
+        iter += 1
+    }
+    for index in 0..count {
+        if index != selected && probabilities[index] > confidence {
+            probabilities[index] = confidence
+        }
+    }
+}
+
+fn final_distribution(model_probabilities: [f32], selected: u64, confidence: f32) -> Vec<f32> {
+    let probabilities = model_probabilities.to_vec()
+    let count = probabilities.len()
+    if count == 0 || selected >= count {
+        return probabilities
+    }
+    let orig_selected = probabilities[selected]
+    let plain_idx = language_index(Language.Plain)
+    if confidence < orig_selected && orig_selected > 0.0 {
+        if selected != plain_idx && plain_idx < count {
+            let scale = confidence / orig_selected
+            let sum_non_plain = 0.0f32
+            for index in 0..count {
+                if index == plain_idx {
+                    continue
+                }
+                let scaled = if index == selected {
+                    confidence
+                } else {
+                    probabilities[index] * scale
+                }
+                probabilities[index] = scaled
+                sum_non_plain += scaled
+            }
+            probabilities[plain_idx] = std.f32.max(1.0 - sum_non_plain, 0.0)
+            clamp_runner_ups(mut probabilities, selected, confidence)
+            return probabilities
+        }
+        let excess = orig_selected - confidence
+        probabilities[selected] = confidence
+        if count > 1 {
+            let bonus = excess / (count - 1).to_f32()
+            for index in 0..count {
+                if index != selected {
+                    probabilities[index] = probabilities[index] + bonus
+                }
+            }
+        }
+        clamp_runner_ups(mut probabilities, selected, confidence)
+        return probabilities
+    }
+    let others = 0.0f32
+    for index in 0..count {
+        if index != selected {
+            others += probabilities[index]
+        }
+    }
+    probabilities[selected] = confidence
+    let remaining = std.f32.max(1.0 - confidence, 0.0)
+    let fallback = if count > 1 {
+        remaining / (count - 1).to_f32()
+    } else {
+        0.0
+    }
+    for index in 0..count {
+        if index == selected {
+            continue
+        }
+        if others > 0.0 {
+            probabilities[index] = probabilities[index] * remaining / others
+        } else {
+            probabilities[index] = fallback
+        }
+    }
+    clamp_runner_ups(mut probabilities, selected, confidence)
+    probabilities
+}
+
+fn detection_from_scores(scores: ScoreSet, temperature: f32, cap: f32) -> Detection {
+    let decision_probabilities = softmax(scores.decision)
+    let order = Vec.with_capacity(decision_probabilities.len())
+    for index in 0..decision_probabilities.len() {
+        order.push(index)
+    }
+    order.sort_by { left, right =>
+        let cmp = cmp_f32_desc(decision_probabilities[left], decision_probabilities[right])
+        if cmp == .Equal { cmp_u64(left, right) } else { cmp }
+    }
+    let top = 0u64
+    if order.len() > 0 {
+        top = order[0]
+    }
+    let top_confidence = 0.0
+    if top < decision_probabilities.len() {
+        top_confidence = decision_probabilities[top]
+    }
+    let uncertain = top_confidence < 0.08
+    let top_language = language_from_index(top)
+    let language = if uncertain { Language.Plain } else { top_language }
+    let model_probabilities = calibrated_softmax(scores.raw, temperature)
+    let selected = language_index(language)
+    let model_confidence = 0.0
+    if selected < model_probabilities.len() {
+        model_confidence = model_probabilities[selected]
+    }
+    let rule_confidence = 0.0
+    if selected < scores.rule_probabilities.len() {
+        rule_confidence = scores.rule_probabilities[selected]
+    }
+    let combined = combine_probabilities(model_confidence, rule_confidence)
+    if uncertain && top_confidence > combined {
+        combined = top_confidence
+    }
+    let confidence = std.f32.min(combined, cap)
+    let content_confidence = std.f32.min(model_confidence, cap)
+    let probabilities = final_distribution(model_probabilities, selected, confidence)
+    order.sort_by { left, right =>
+        if left == selected && right != selected {
+            .Less
+        } else if right == selected && left != selected {
+            .Greater
+        } else {
+            let cmp = cmp_f32_desc(probabilities[left], probabilities[right])
+            if cmp == .Equal { cmp_u64(left, right) } else { cmp }
+        }
+    }
+    let alternatives = Vec.with_capacity(order.len())
+    for index in order {
+        let value = 0.0
+        if index < probabilities.len() {
+            value = probabilities[index]
+        }
+        alternatives.push((language_from_index(index), value))
+    }
+    Detection {
+        language,
+        confidence,
+        content_confidence,
+        alternatives,
+        sufficient_content: true,
+    }
+}
+
+fn strip_comment_markers(bytes: [u8]) -> Vec<u8> {
+    let first = trim_start_ascii(bytes)
+    let is_block_c = bytes_starts_with(first, b"/*")
+    let is_block_html = bytes_starts_with(first, b"<!--")
+    let out = Vec.with_capacity(bytes.len())
+    let start = 0
+    while start <= bytes.len() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        let cleaned = trim_start_ascii(bytes[start..end])
+        if is_block_c {
+            cleaned = trim_end_ascii(cleaned)
+            if bytes_ends_with(cleaned, b"*/") {
+                cleaned = cleaned[..cleaned.len() - 2]
+            }
+            cleaned = trim_end_ascii(cleaned)
+            if bytes_starts_with(cleaned, b"/*") {
+                cleaned = cleaned[2..]
+                if bytes_starts_with(cleaned, b"*") {
+                    cleaned = cleaned[1..]
+                }
+            } else if bytes_starts_with(cleaned, b"*") {
+                cleaned = cleaned[1..]
+            }
+            cleaned = trim_ascii(cleaned)
+        } else if is_block_html {
+            if bytes_starts_with(cleaned, b"<!--") {
+                cleaned = cleaned[4..]
+            }
+            cleaned = trim_end_ascii(cleaned)
+            if bytes_ends_with(cleaned, b"-->") {
+                cleaned = cleaned[..cleaned.len() - 3]
+            }
+            cleaned = trim_ascii(cleaned)
+        } else {
+            if bytes_starts_with(cleaned, b"//") {
+                let rest = cleaned[2..]
+                if bytes_starts_with(rest, b"/") || bytes_starts_with(rest, b"!") {
+                    cleaned = rest[1..]
+                } else {
+                    cleaned = rest
+                }
+            } else if bytes_starts_with(cleaned, b"#") {
+                cleaned = cleaned[1..]
+            } else if bytes_starts_with(cleaned, b"--") {
+                cleaned = cleaned[2..]
+            } else if bytes_starts_with(cleaned, b";") {
+                cleaned = cleaned[1..]
+            }
+            cleaned = trim_ascii(cleaned)
+        }
+        out.push_bytes(cleaned)
+        out.push('\n')
+        if end >= bytes.len() {
+            break
+        }
+        start = end + 1
+    }
+    out
+}
+
+fn plain_detection() -> Detection {
+    Detection {
+        language: Language.Plain,
+        confidence: 1.0,
+        content_confidence: 1.0,
+        alternatives: [(Language.Plain, 1.0)],
+        sufficient_content: true,
+    }
+}
+
+fn classify_segment(bytes: [u8], hint: Option<Language>, kind: SegmentKind) -> Detection {
+    let prepared = bytes.to_vec()
+    if kind == .Comment {
+        prepared = strip_comment_markers(bytes)
+    }
+    let all_ws = for byte in prepared {
+        if !is_ascii_ws(byte) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_ws {
+        return plain_detection()
+    }
+    let scores = score_set_new(chunked_content_scores(prepared))
+    if hint is .Some(language) {
+        score_set_add_rule(mut scores, language, 4.0, RULE_SEGMENT_HINT)
+    }
+    if kind == .Comment && prose_like(prepared) {
+        score_set_add_rule(mut scores, Language.Plain, 3.0, RULE_PROSE)
+    }
+    detection_from_scores(scores, temperature(kind), 1.0)
+}
+
+pub fn classify_region_bytes(
+    kind: SegmentKind,
+    hint: Option<Language>,
+    bytes: [u8],
+    container: Language,
+) -> (Language, f32, f32) {
+    if kind == .Outer {
+        return (container, 1.0, 1.0)
+    }
+    let det = classify_segment(bytes, hint, kind)
+    (det.language, det.confidence, det.content_confidence)
+}
+
+fn detect_with_segmentation(path: Option<str>, bytes: [u8]) -> (Detection, Segmentation) {
+    let segmentation = segment(bytes)
+    let sufficient = sufficient_content(bytes)
+    let has_hint = has_hint(path, bytes)
+    let outer_has_content = for byte in segmentation.outer_evidence {
+        if !is_ascii_ws(byte) {
+            break true
+        }
+    } else {
+        false
+    }
+    let outer_source = bytes
+    if segmentation.has_embedded && outer_has_content {
+        outer_source = segmentation.outer_evidence
+    }
+    let scores = score_set_new(chunked_content_scores(outer_source))
+    if scores.decision.len() == CLASS_COUNT {
+        let top_idx = 0u64
+        for idx in 1..CLASS_COUNT {
+            if scores.decision[idx] > scores.decision[top_idx] {
+                top_idx = idx
+            }
+        }
+        let toml_idx = language_index(Language.Toml)
+        let ini_idx = language_index(Language.Ini)
+        if top_idx == toml_idx
+            && scores.decision[toml_idx] - scores.decision[ini_idx] < 3.0
+            && has_ini_bare_values(outer_source)
+        {
+            score_set_add_rule(mut scores, Language.Ini, 3.0, 0.80)
+        }
+    }
+    if segmentation.markdown_fence || segmentation.yaml_frontmatter {
+        score_set_add_rule(mut scores, Language.Markdown, 4.0, RULE_MARKDOWN_FENCE)
+    }
+    if segmentation.html_embed {
+        score_set_add_rule(mut scores, Language.Html, 4.0, RULE_HTML_EMBED)
+    }
+    if prose_like(outer_source) {
+        score_set_add_rule(mut scores, Language.Plain, 3.0, RULE_PROSE)
+    }
+    for hint in collect_hints(path, bytes) {
+        score_set_add_rule(mut scores, hint.language, hint.bonus, hint.confidence)
+    }
+    let cap = 1.0
+    if !sufficient && !has_hint {
+        cap = INSUFFICIENT_CONFIDENCE_CAP
+    }
+    let detection = detection_from_scores(scores, temperature(.Outer), cap)
+    detection.sufficient_content = sufficient
+    (detection, segmentation)
+}
+
+fn analyze_impl(path: Option<str>, bytes: [u8]) -> Analysis {
+    let result = detect_with_segmentation(path, bytes)
+    let detection = result.0
+    let segmentation = result.1
+    let segments = Vec.with_capacity(segmentation.segments.len())
+    for raw in segmentation.segments {
+        if raw.kind == .Outer {
+            segments.push(Segment {
+                start_line: raw.start_line,
+                end_line: raw.end_line,
+                kind: raw.kind,
+                hint: raw.hint,
+                language: detection.language,
+                confidence: detection.confidence,
+                content_confidence: detection.content_confidence,
+            })
+        } else {
+            let classified = classify_region_bytes(raw.kind, raw.hint, raw.bytes, detection.language)
+            segments.push(Segment {
+                start_line: raw.start_line,
+                end_line: raw.end_line,
+                kind: raw.kind,
+                hint: raw.hint,
+                language: classified.0,
+                confidence: classified.1,
+                content_confidence: classified.2,
+            })
+        }
+    }
+    Analysis { detection, segments }
+}
+
+pub fn detect(bytes: [u8]) -> Detection {
+    detect_with_segmentation(.None, bytes).0
+}
+
+pub fn detect_with_hints(path: Option<str>, bytes: [u8]) -> Detection {
+    detect_with_segmentation(path, bytes).0
+}
+
+pub fn analyze(bytes: [u8]) -> Analysis {
+    analyze_impl(.None, bytes)
+}
+
+pub fn analyze_with_hints(path: Option<str>, bytes: [u8]) -> Analysis {
+    analyze_impl(path, bytes)
+}

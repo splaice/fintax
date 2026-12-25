@@ -1,0 +1,13 @@
+CREATE TABLE projects (
+    id INTEGER PRIMARY KEY,
+    name VARCHAR(120) NOT NULL,
+    owner_id INTEGER NOT NULL,
+    archived BOOLEAN DEFAULT FALSE
+);
+
+SELECT p.name, COUNT(t.id) AS task_count
+FROM projects p
+JOIN tasks t ON t.project_id = p.id
+WHERE p.archived = FALSE
+GROUP BY p.id, p.name
+ORDER BY task_count DESC;

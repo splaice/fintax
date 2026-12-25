@@ -1,0 +1,13 @@
+[package]
+name = "tiny-tool"
+version = "0.2.0"
+edition = "2021"
+authors = ["Sam <sam@example.com>"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[profile.release]
+lto = true
+strip = true

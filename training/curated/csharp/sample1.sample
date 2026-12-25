@@ -1,0 +1,18 @@
+using System;
+using System.Collections.Generic;
+
+namespace Example.App
+{
+    public sealed class Inventory
+    {
+        private readonly Dictionary<string, int> counts = new();
+
+        public void Add(string item, int quantity)
+        {
+            counts.TryGetValue(item, out var current);
+            counts[item] = current + quantity;
+        }
+
+        public int Get(string item) => counts.TryGetValue(item, out var value) ? value : 0;
+    }
+}

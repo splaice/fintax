@@ -1,0 +1,15 @@
+# Tiny Tool
+
+A small command-line utility for **fast file processing**.
+
+## Install
+
+```sh
+cargo install tiny-tool
+```
+
+## Usage
+
+- Run `tiny-tool check .`
+- Pass `--verbose` for details
+- See the [documentation](https://example.com/docs)

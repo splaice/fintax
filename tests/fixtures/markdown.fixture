@@ -1,0 +1,11 @@
+# HTTP Retry Notes
+
+## Rules
+
+1. Retry idempotent requests only.
+2. Use exponential backoff with jitter.
+3. Stop after three attempts.
+
+> Never retry a request with a non-empty body unless the server is idempotent.
+
+See `docs/retries.md` for examples.

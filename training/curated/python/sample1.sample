@@ -1,0 +1,12 @@
+from dataclasses import dataclass
+from pathlib import Path
+
+@dataclass
+class Config:
+    name: str
+    workers: int = 4
+
+def load_config(path: Path) -> Config:
+    text = path.read_text(encoding="utf-8")
+    values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    return Config(name=values.get("name", "app"), workers=int(values.get("workers", 4)))

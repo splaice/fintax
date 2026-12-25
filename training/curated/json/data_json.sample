@@ -1,0 +1,5 @@
+[
+  {"id": 1, "name": "alpha", "active": true, "score": 9.5},
+  {"id": 2, "name": "beta", "active": false, "score": 4.25},
+  {"id": 3, "name": "gamma", "active": true, "score": 7.0}
+]

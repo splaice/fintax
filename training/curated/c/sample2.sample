@@ -1,0 +1,10 @@
+namespace demo {
+template <typename T>
+class Buffer {
+public:
+    explicit Buffer(std::size_t capacity) : data_(capacity) {}
+    std::size_t size() const { return data_.size(); }
+private:
+    std::vector<T> data_;
+};
+}

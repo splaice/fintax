@@ -1,0 +1,8 @@
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn distance(p: &Point) -> f64 {
+    ((p.x * p.x + p.y * p.y) as f64).sqrt()
+}

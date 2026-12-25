@@ -1,0 +1,14 @@
+import Foundation
+
+enum Direction: String {
+    case north, south, east, west
+}
+
+struct Grid {
+    let width: Int
+    let height: Int
+
+    func contains(x: Int, y: Int) -> Bool {
+        x >= 0 && y >= 0 && x < width && y < height
+    }
+}

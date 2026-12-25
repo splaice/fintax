@@ -1,0 +1,1072 @@
+namespace fintax
+
+pub struct RawSegment {
+    pub start_line: u32,
+    pub end_line: u32,
+    pub kind: SegmentKind,
+    pub hint: Option<Language>,
+    pub bytes: Vec<u8>,
+}
+
+@derive(Copy, Eq)
+pub struct RawRegion {
+    pub start_line: u32,
+    pub end_line: u32,
+    pub kind: SegmentKind,
+    pub hint: Option<Language>,
+}
+
+priv struct BlockScan {
+    blocks: Vec<Block>,
+    markdown_fence: bool,
+    html_embed: bool,
+    yaml_frontmatter: bool,
+    frontmatter_close: Option<u64>,
+}
+
+pub struct Segmentation {
+    pub segments: Vec<RawSegment>,
+    pub outer_evidence: Vec<u8>,
+    pub has_embedded: bool,
+    pub markdown_fence: bool,
+    pub html_embed: bool,
+    pub yaml_frontmatter: bool,
+}
+
+@derive(Copy)
+struct SourceLine {
+    number: u32,
+    start: u64,
+    end: u64,
+}
+
+@derive(Copy)
+struct Block {
+    start: u64,
+    end: u64,
+    kind: SegmentKind,
+    hint: Option<Language>,
+    exclude: bool,
+}
+
+fn split_lines(data: [u8]) -> Vec<SourceLine> {
+    let lines = Vec.new()
+    let start = 0
+    let number = 1u32
+    let index = 0
+    while index < data.len() {
+        if data[index] == '\n' {
+            let end = index
+            if end > start && data[end - 1] == '\r' {
+                end -= 1
+            }
+            lines.push(SourceLine { number, start, end })
+            number = number.saturating_add(1)
+            start = index + 1
+        }
+        index += 1
+    }
+    if start < data.len() {
+        let end = data.len()
+        if end > start && data[end - 1] == '\r' {
+            end -= 1
+        }
+        lines.push(SourceLine { number, start, end })
+    }
+    lines
+}
+
+fn fence_marker(line: [u8]) -> Option<(u8, u64, Vec<u8>)> {
+    let trimmed = trim_start_ascii(line)
+    if bytes_starts_with(trimmed, b"//") {
+        return .None
+    }
+    let indent = line.len() - trimmed.len()
+    if contains_byte(line[..indent], '\t') || indent > 3 {
+        return .None
+    }
+    if trimmed.len() < 3 {
+        return .None
+    }
+    let marker = trimmed[0]
+    if marker != '`' && marker != '~' {
+        return .None
+    }
+    if trimmed[1] != marker || trimmed[2] != marker {
+        return .None
+    }
+    let count = 0u64
+    while count < trimmed.len() && trimmed[count] == marker {
+        count += 1
+    }
+    let info = if count < trimmed.len() { trimmed[count..] } else { trimmed[trimmed.len()..] }
+    let info = trim_ascii(info)
+    if marker == '`' && contains_byte(info, '`') {
+        return .None
+    }
+    let token_end = 0u64
+    while token_end < info.len() && !is_ascii_ws(info[token_end]) {
+        token_end += 1
+    }
+    let token = Vec.with_capacity(token_end)
+    let i = 0
+    while i < token_end {
+        token.push(info[i])
+        i += 1
+    }
+    .Some((marker, count, token))
+}
+
+fn parse_info_language(info: [u8]) -> Option<Language> {
+    let text = try {
+        std.text.from_utf8_slice(info)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let end = 0u64
+    while end < text.len() {
+        let b = text.byte(end)
+        if !is_ascii_alnum(b) && b != '_' && b != '+' && b != '#' && b != '-' {
+            break
+        }
+        end += 1
+    }
+    let token = text[..end]
+    language_from_name(token)
+}
+
+fn any_occupied(occupied: [bool], start: u64, end: u64) -> bool {
+    if start > end || end >= occupied.len() {
+        return true
+    }
+    let i = start
+    while i <= end {
+        if occupied[i] {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn add_block(
+    mut blocks: Vec<Block>,
+    mut occupied: [bool],
+    start: u64,
+    end: u64,
+    kind: SegmentKind,
+    hint: Option<Language>,
+    exclude: bool,
+) {
+    if any_occupied(occupied, start, end) {
+        return
+    }
+    let i = start
+    while i <= end {
+        occupied[i] = true
+        i += 1
+    }
+    blocks.push(Block { start, end, kind, hint, exclude })
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_'
+}
+
+fn matches_ignore_case_at(haystack: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len() > haystack.len() {
+        return false
+    }
+    let j = 0u64
+    while j < needle.len() {
+        if ascii_lower_byte(haystack[pos + j]) != ascii_lower_byte(needle[j]) {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+fn find_html_open_tag(line: [u8], tag: [u8]) -> Option<u64> {
+    let trimmed = trim_start_ascii(line)
+    if bytes_starts_with(trimmed, b"//")
+        || bytes_starts_with(trimmed, b"#")
+        || bytes_starts_with(trimmed, b"--")
+        || bytes_starts_with(trimmed, b"<!--")
+        || bytes_starts_with(trimmed, b"/*")
+    {
+        return .None
+    }
+    let in_single = false
+    let in_double = false
+    let in_backtick = false
+    let i = 0u64
+    while i < line.len() {
+        let b = line[i]
+        if in_single {
+            if b == '\\' && i + 1 < line.len() {
+                i += 2
+                continue
+            }
+            if b == '\'' {
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if b == '\\' && i + 1 < line.len() {
+                i += 2
+                continue
+            }
+            if b == '"' {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if in_backtick {
+            if b == '`' {
+                in_backtick = false
+            }
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < line.len() && line[i + 1] == '/' {
+            break
+        }
+        if b == '-' && i + 1 < line.len() && line[i + 1] == '-' {
+            break
+        }
+        if b == '#' && (i == 0 || is_ascii_ws(line[i - 1])) {
+            break
+        }
+        if b == '"' {
+            in_double = true
+            i += 1
+            continue
+        }
+        if b == '`' {
+            in_backtick = true
+            i += 1
+            continue
+        }
+        if b == '\'' {
+            let prev_alnum = i > 0 && is_ascii_alnum(line[i - 1])
+            if !prev_alnum {
+                in_single = true
+            }
+            i += 1
+            continue
+        }
+        if b == '<' && matches_ignore_case_at(line, i, tag) {
+            let prev_ident = i > 0 && is_ident_byte(line[i - 1])
+            let after = i + tag.len()
+            let valid_after = after == line.len()
+                || line[after] == '>'
+                || is_ascii_ws(line[after])
+            if !prev_ident && valid_after {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn is_self_closing_html_tag(tag_slice: [u8]) -> bool {
+    let in_single = false
+    let in_double = false
+    let i = 0u64
+    while i < tag_slice.len() {
+        let b = tag_slice[i]
+        if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if b == '"' {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '>' {
+            return i > 0 && tag_slice[i - 1] == '/'
+        }
+        i += 1
+    }
+    false
+}
+
+fn has_html_tag_marker(data: [u8], tag: [u8]) -> bool {
+    if data.len() < tag.len() {
+        return false
+    }
+    let limit = data.len() - tag.len()
+    let i = 0u64
+    while i <= limit {
+        if data[i] == '<' && matches_ignore_case_at(data, i, tag) {
+            let prev_ident = i > 0 && is_ident_byte(data[i - 1])
+            let after = i + tag.len()
+            let valid_after = after == data.len()
+                || data[after] == '>'
+                || data[after] == '/'
+                || is_ascii_ws(data[after])
+            if !prev_ident && valid_after {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn has_html_document_marker(data: [u8]) -> bool {
+    has_html_tag_marker(data, b"<!doctype")
+        || has_html_tag_marker(data, b"<html")
+        || has_html_tag_marker(data, b"<head")
+        || has_html_tag_marker(data, b"<body")
+        || has_html_tag_marker(data, b"<template")
+        || has_html_tag_marker(data, b"<svg")
+}
+
+fn html_embedded(line: [u8]) -> Option<(u64, str, Language)> {
+    if find_html_open_tag(line, b"<script") is .Some(pos) {
+        let language = Language.Javascript
+        if find_ignore_case(line[pos..], b"application/json") is .Some(_)
+            || find_ignore_case(line[pos..], b"application/ld+json") is .Some(_)
+        {
+            language = Language.Json
+        }
+        return .Some((pos, "</script>", language))
+    }
+    if find_html_open_tag(line, b"<style") is .Some(pos) {
+        return .Some((pos, "</style>", Language.Css))
+    }
+    .None
+}
+
+fn is_single_quote_prefix(b: u8) -> bool {
+    let lower = ascii_lower_byte(b)
+    lower == 'r' || lower == 'f' || lower == 'b' || lower == 'u'
+}
+
+fn is_double_quote_prefix(a: u8, b: u8) -> bool {
+    let la = ascii_lower_byte(a)
+    let lb = ascii_lower_byte(b)
+    (la == 'r' && lb == 'f')
+        || (la == 'f' && lb == 'r')
+        || (la == 'r' && lb == 'b')
+        || (la == 'b' && lb == 'r')
+}
+
+fn triple_quote(line: [u8]) -> Option<(str, u64)> {
+    let trimmed = trim_start_ascii(line)
+    let prefix_len = 0u64
+    if trimmed.len() >= 5 && is_double_quote_prefix(trimmed[0], trimmed[1]) {
+        prefix_len = 2
+    } else if trimmed.len() >= 4 && is_single_quote_prefix(trimmed[0]) {
+        prefix_len = 1
+    }
+    let rest = trimmed[prefix_len..]
+    if bytes_starts_with(rest, b"\"\"\"") {
+        return .Some(("\"\"\"", prefix_len + 3))
+    }
+    if bytes_starts_with(rest, b"'''") {
+        return .Some(("'''", prefix_len + 3))
+    }
+    .None
+}
+
+fn heredoc_delimiter(line: [u8]) -> Option<Vec<u8>> {
+    let position = find_bytes(line, b"<<")
+    if position is .None {
+        return .None
+    }
+    let pos = position ?? 0
+    let after = line[pos + 2..]
+    if bytes_starts_with(after, b"-") {
+        after = after[1..]
+    }
+    after = trim_start_ascii(after)
+    if after.len() == 0 {
+        return .None
+    }
+    let delimiter = Vec.new()
+    let quoted = false
+    if bytes_starts_with(after, b"'") {
+        let rest = after[1..]
+        let end: Option<u64> = .None
+        let i = 0
+        while i < rest.len() {
+            if rest[i] == '\'' {
+                end = .Some(i)
+                break
+            }
+            i += 1
+        }
+        if end is .None {
+            return .None
+        }
+        delimiter = rest[..end ?? 0].to_vec()
+        quoted = true
+    } else if bytes_starts_with(after, b"\"") {
+        let rest = after[1..]
+        let end: Option<u64> = .None
+        let i = 0
+        while i < rest.len() {
+            if rest[i] == '\"' {
+                end = .Some(i)
+                break
+            }
+            i += 1
+        }
+        if end is .None {
+            return .None
+        }
+        delimiter = rest[..end ?? 0].to_vec()
+        quoted = true
+    } else {
+        let end = 0u64
+        while end < after.len() && is_ascii_alnum(after[end]) || (end < after.len() && after[end] == '_') {
+            end += 1
+        }
+        delimiter = after[..end].to_vec()
+    }
+    if delimiter.len() == 0 {
+        return .None
+    }
+    if !quoted {
+        for byte in delimiter {
+            if !(byte >= 'A' && byte <= 'Z') && !is_ascii_digit(byte) && byte != '_' {
+                return .None
+            }
+        }
+    }
+    .Some(delimiter)
+}
+
+fn line_comment_marker(line: [u8]) -> Option<u8> {
+    let trimmed = trim_start_ascii(line)
+    if bytes_starts_with(trimmed, b"#!") {
+        return .None
+    }
+    if bytes_starts_with(trimmed, b"//") {
+        return .Some('/')
+    }
+    if bytes_starts_with(trimmed, b"#") {
+        return .Some('#')
+    }
+    if bytes_starts_with(trimmed, b";") {
+        return .Some(';')
+    }
+    if bytes_starts_with(trimmed, b"--") {
+        return .Some('-')
+    }
+    .None
+}
+
+fn append_lines(
+    mut out: Vec<u8>,
+    data: [u8],
+    lines: [SourceLine],
+    start: u64,
+    end: u64,
+) {
+    let offset = 0u64
+    let i = start
+    while i <= end {
+        if offset > 0 {
+            out.push('\n')
+        }
+        let line = lines[i]
+        out.push_bytes(data[line.start..line.end])
+        offset += 1
+        i += 1
+    }
+}
+
+priv fn is_yaml_key_line(line: [u8]) -> bool {
+    let trimmed = trim_ascii(line)
+    if trimmed.len() < 2 || trimmed[0] == '#' || trimmed[0] == '-' {
+        return false
+    }
+    let colon = std.bytes.find_byte(trimmed, 0, trimmed.len(), ':')
+    if colon == 0 || colon >= trimmed.len() {
+        return false
+    }
+    if colon + 1 < trimmed.len() && !is_ascii_ws(trimmed[colon + 1]) {
+        return false
+    }
+    let first = trimmed[0]
+    if !is_ascii_alpha(first) && first != '_' {
+        return false
+    }
+    let i = 1u64
+    while i < colon {
+        let b = trimmed[i]
+        if !is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn subsequent_looks_like_yaml(
+    data: [u8],
+    lines: [SourceLine],
+    start: u64,
+) -> bool {
+    let checked = 0u64
+    let yaml_lines = 0u64
+    let non_yaml = 0u64
+    let i = start
+    while i < lines.len() && checked < 10 {
+        let trimmed = trim_ascii(data[lines[i].start..lines[i].end])
+        if trimmed.len() == 0 {
+            i += 1
+            continue
+        }
+        checked += 1
+        if bytes_starts_with(trimmed, b"##") {
+            return false
+        }
+        if is_yaml_key_line(trimmed)
+            || bytes_equal(trimmed, b"---")
+            || bytes_equal(trimmed, b"...")
+        {
+            yaml_lines += 1
+        } else if bytes_starts_with(trimmed, b"#") || bytes_starts_with(trimmed, b"- ") {
+            // Ambiguous between YAML comment/list and Markdown heading/bullet
+        } else {
+            non_yaml += 1
+        }
+        i += 1
+    }
+    yaml_lines > 0 && non_yaml == 0
+}
+
+priv fn scan_blocks(data: [u8], lines: [SourceLine]) -> BlockScan {
+    let blocks: Vec<Block> = Vec.new()
+    let occupied: Vec<bool> = Vec.filled(lines.len(), false)
+    let markdown_fence = false
+    let html_embed = false
+    let yaml_frontmatter = false
+    let frontmatter_close: Option<u64> = .None
+
+    // Single top-down scan (outermost delimiter wins).
+    let index = 0u64
+    while index < lines.len() {
+        if occupied[index] {
+            index += 1
+            continue
+        }
+        let line = data[lines[index].start..lines[index].end]
+        let trimmed = trim_start_ascii(line)
+
+        // 1. Line-0 YAML frontmatter (`---` ... `---` / `...` within first 60 lines).
+        if index == 0 {
+            let line0 = trim_ascii(strip_utf8_bom(line))
+            if bytes_equal(line0, b"---") {
+                let limit = if lines.len() < 60 { lines.len() } else { 60 }
+                let close: Option<u64> = .None
+                let scan = 1u64
+                while scan < limit {
+                    let scan_trimmed = trim_ascii(data[lines[scan].start..lines[scan].end])
+                    if bytes_equal(scan_trimmed, b"---") || bytes_equal(scan_trimmed, b"...") {
+                        close = .Some(scan)
+                        break
+                    }
+                    scan += 1
+                }
+                if close is .Some(close_index) && close_index > 1 {
+                    let has_yaml_key = false
+                    let k = 1u64
+                    while k < close_index {
+                        let interior = data[lines[k].start..lines[k].end]
+                        if is_yaml_key_line(interior) {
+                            has_yaml_key = true
+                            break
+                        }
+                        k += 1
+                    }
+                    let has_subsequent = false
+                    let s = close_index + 1
+                    while s < lines.len() {
+                        let sub = trim_ascii(data[lines[s].start..lines[s].end])
+                        if sub.len() > 0 {
+                            has_subsequent = true
+                            break
+                        }
+                        s += 1
+                    }
+                    if has_yaml_key
+                        && has_subsequent
+                        && !subsequent_looks_like_yaml(data, lines, close_index + 1)
+                    {
+                        yaml_frontmatter = true
+                        frontmatter_close = .Some(close_index)
+                        occupied[0] = true
+                        occupied[close_index] = true
+                        add_block(
+                            mut blocks,
+                            mut occupied,
+                            1,
+                            close_index - 1,
+                            .Code,
+                            .Some(Language.Yaml),
+                            true,
+                        )
+                        index = close_index + 1
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 2. Markdown fenced code blocks (``` / ~~~).
+        let fence = fence_marker(line)
+        if fence is .Some(value) {
+            let marker = value.0
+            let count = value.1
+            let info = value.2
+            let close: Option<u64> = .None
+            let scan = index + 1
+            while scan < lines.len() {
+                if occupied[scan] {
+                    scan += 1
+                    continue
+                }
+                let scan_line = data[lines[scan].start..lines[scan].end]
+                let other = fence_marker(scan_line)
+                if other is .Some(other_value)
+                    && other_value.0 == marker
+                    && other_value.1 >= count
+                    && other_value.2.len() == 0
+                {
+                    close = .Some(scan)
+                    break
+                }
+                scan += 1
+            }
+            if close is .Some(close_index) {
+                markdown_fence = true
+                occupied[index] = true
+                occupied[close_index] = true
+                let end = if close_index > 0 { close_index - 1 } else { 0 }
+                let hint = parse_info_language(info)
+                if end > index && !any_occupied(occupied, index + 1, end) {
+                    add_block(
+                        mut blocks,
+                        mut occupied,
+                        index + 1,
+                        end,
+                        .Code,
+                        hint,
+                        true,
+                    )
+                }
+                index = close_index + 1
+                continue
+            }
+        }
+
+        // 3. HTML <script> / <style> blocks.
+        let embedded = html_embedded(line)
+        if embedded is .Some(value) {
+            let tag_pos = value.0
+            let close_tag = value.1
+            let hint = value.2
+            if is_self_closing_html_tag(line[tag_pos..]) {
+                if has_html_document_marker(data) {
+                    html_embed = true
+                }
+                index += 1
+                continue
+            }
+            if find_ignore_case(line[tag_pos..], close_tag) is .Some(_) {
+                html_embed = true
+                index += 1
+                continue
+            }
+            let close: Option<u64> = .None
+            let scan = index + 1
+            while scan < lines.len() {
+                let scan_line = data[lines[scan].start..lines[scan].end]
+                if find_ignore_case(scan_line, close_tag) is .Some(_) {
+                    close = .Some(scan)
+                    break
+                }
+                scan += 1
+            }
+            if close is .Some(close_index) {
+                html_embed = true
+                if close_index > index + 1 && !any_occupied(occupied, index + 1, close_index - 1) {
+                    add_block(
+                        mut blocks,
+                        mut occupied,
+                        index + 1,
+                        close_index - 1,
+                        .Code,
+                        .Some(hint),
+                        true,
+                    )
+                }
+                index = close_index + 1
+                continue
+            }
+            if has_html_document_marker(data) {
+                html_embed = true
+            }
+            index += 1
+            continue
+        }
+
+        // 4. HTML <!-- ... --> comments (excluded from outer evidence).
+        if bytes_starts_with(trimmed, b"<!--") {
+            let close_in_line = find_bytes(trimmed[4..], b"-->")
+            if close_in_line is .Some(close_pos) {
+                let after = trim_ascii(trimmed[4 + close_pos + 3..])
+                let exclude = after.len() == 0
+                if !any_occupied(occupied, index, index) {
+                    add_block(mut blocks, mut occupied, index, index, .Comment, .None, exclude)
+                }
+                index += 1
+                continue
+            }
+            let close: Option<u64> = .None
+            let scan = index + 1
+            while scan < lines.len() {
+                let scan_line = data[lines[scan].start..lines[scan].end]
+                if find_bytes(scan_line, b"-->") is .Some(_) {
+                    close = .Some(scan)
+                    break
+                }
+                scan += 1
+            }
+            if close is .Some(close_index) {
+                let close_line = data[lines[close_index].start..lines[close_index].end]
+                let close_pos = find_bytes(close_line, b"-->") ?? close_line.len()
+                let after = trim_ascii(close_line[close_pos + 3..])
+                let end = if after.len() == 0 {
+                    close_index
+                } else if close_index > 0 {
+                    close_index - 1
+                } else {
+                    0
+                }
+                if !any_occupied(occupied, index, end) {
+                    add_block(
+                        mut blocks,
+                        mut occupied,
+                        index,
+                        end,
+                        .Comment,
+                        .None,
+                        true,
+                    )
+                }
+                index = close_index + 1
+                continue
+            }
+        }
+
+        // 5. C-style /* ... */ block comments.
+        if bytes_starts_with(trimmed, b"/*") {
+            let close_in_line = find_bytes(trimmed[2..], b"*/")
+            if close_in_line is .Some(close_pos) {
+                let after = trim_ascii(trimmed[2 + close_pos + 2..])
+                if after.len() == 0 {
+                    if !any_occupied(occupied, index, index) {
+                        add_block(mut blocks, mut occupied, index, index, .Comment, .None, true)
+                    }
+                    index += 1
+                    continue
+                }
+            } else {
+                let close: Option<u64> = .None
+                let scan = index + 1
+                while scan < lines.len() {
+                    let scan_line = data[lines[scan].start..lines[scan].end]
+                    if find_bytes(scan_line, b"*/") is .Some(_) {
+                        close = .Some(scan)
+                        break
+                    }
+                    scan += 1
+                }
+                if close is .Some(close_index) {
+                    let close_line = data[lines[close_index].start..lines[close_index].end]
+                    let close_pos = find_bytes(close_line, b"*/") ?? close_line.len()
+                    let after = trim_ascii(close_line[close_pos + 2..])
+                    let end = if after.len() == 0 {
+                        close_index
+                    } else if close_index > 0 {
+                        close_index - 1
+                    } else {
+                        0
+                    }
+                    if !any_occupied(occupied, index, end) {
+                        add_block(
+                            mut blocks,
+                            mut occupied,
+                            index,
+                            end,
+                            .Comment,
+                            .None,
+                            true,
+                        )
+                    }
+                    index = close_index + 1
+                    continue
+                }
+            }
+        }
+
+        // 6. Line-initial triple-quoted strings (""" / ''').
+        let quote = triple_quote(line)
+        if quote is .Some(quote_info) {
+            let quote_text = quote_info.0
+            let body = trimmed[quote_info.1..]
+            if find_bytes(body, quote_text) is .None {
+                let close: Option<u64> = .None
+                let scan = index + 1
+                while scan < lines.len() {
+                    let scan_line = data[lines[scan].start..lines[scan].end]
+                    if find_bytes(scan_line, quote_text) is .Some(_) {
+                        close = .Some(scan)
+                        break
+                    }
+                    scan += 1
+                }
+                if close is .Some(close_index) {
+                    if !any_occupied(occupied, index, close_index) {
+                        add_block(
+                            mut blocks,
+                            mut occupied,
+                            index,
+                            close_index,
+                            .String,
+                            .None,
+                            true,
+                        )
+                    }
+                    index = close_index + 1
+                    continue
+                }
+            }
+        }
+
+        // 7. Shell heredocs (<<HEREDOC).
+        let delimiter = heredoc_delimiter(line)
+        if delimiter is .Some(delim) {
+            let close: Option<u64> = .None
+            let scan = index + 1
+            while scan < lines.len() {
+                let scan_line = data[lines[scan].start..lines[scan].end]
+                if bytes_equal(trim_ascii(scan_line), delim) {
+                    close = .Some(scan)
+                    break
+                }
+                scan += 1
+            }
+            if close is .Some(close_index) {
+                if close_index > index + 1 && !any_occupied(occupied, index + 1, close_index - 1) {
+                    add_block(
+                        mut blocks,
+                        mut occupied,
+                        index + 1,
+                        close_index - 1,
+                        .String,
+                        .None,
+                        true,
+                    )
+                }
+                index = close_index + 1
+                continue
+            }
+        }
+        index += 1
+    }
+
+    // Pass 3: >= 8 consecutive line comments on remaining unoccupied lines.
+    index = 0
+    while index < lines.len() {
+        if occupied[index] {
+            index += 1
+            continue
+        }
+        let line = data[lines[index].start..lines[index].end]
+        let marker = line_comment_marker(line)
+        if marker is .None {
+            index += 1
+            continue
+        }
+        let marker_byte = marker ?? 0
+        let end = index + 1
+        while end < lines.len() && !occupied[end] {
+            let scan_line = data[lines[end].start..lines[end].end]
+            let other = line_comment_marker(scan_line)
+            if other is .Some(other_byte) && other_byte == marker_byte {
+                end += 1
+            } else {
+                break
+            }
+        }
+        if end - index >= 8 && !any_occupied(occupied, index, end - 1) {
+            add_block(
+                mut blocks,
+                mut occupied,
+                index,
+                end - 1,
+                .Comment,
+                .None,
+                true,
+            )
+        }
+        index = end
+    }
+
+    blocks.sort_by { a, b => cmp_u64(a.start, b.start) }
+    BlockScan {
+        blocks,
+        markdown_fence,
+        html_embed,
+        yaml_frontmatter,
+        frontmatter_close,
+    }
+}
+
+pub fn scan_regions(bytes: [u8]) -> Vec<RawRegion> {
+    let lines = split_lines(bytes)
+    if lines.len() == 0 {
+        return Vec.new()
+    }
+    let scanned = scan_blocks(bytes, lines)
+    let regions: Vec<RawRegion> = Vec.with_capacity(scanned.blocks.len() * 2 + 1)
+    let cursor = 0u64
+    for block in scanned.blocks {
+        if block.start > cursor {
+            regions.push(RawRegion {
+                start_line: lines[cursor].number,
+                end_line: lines[block.start - 1].number,
+                kind: .Outer,
+                hint: .None,
+            })
+        }
+        regions.push(RawRegion {
+            start_line: lines[block.start].number,
+            end_line: lines[block.end].number,
+            kind: block.kind,
+            hint: block.hint,
+        })
+        cursor = block.end + 1
+    }
+    if cursor < lines.len() {
+        regions.push(RawRegion {
+            start_line: lines[cursor].number,
+            end_line: lines[lines.len() - 1].number,
+            kind: .Outer,
+            hint: .None,
+        })
+    }
+    regions
+}
+
+pub fn segment(data: [u8]) -> Segmentation {
+    let lines = split_lines(data)
+    if lines.len() == 0 {
+        return Segmentation {
+            segments: Vec.new(),
+            outer_evidence: Vec.new(),
+            has_embedded: false,
+            markdown_fence: false,
+            html_embed: false,
+            yaml_frontmatter: false,
+        }
+    }
+    let scanned = scan_blocks(data, lines)
+    let blocks = scanned.blocks
+    let markdown_fence = scanned.markdown_fence
+    let html_embed = scanned.html_embed
+    let yaml_frontmatter = scanned.yaml_frontmatter
+    let frontmatter_close = scanned.frontmatter_close
+    let segments = Vec.new()
+    let outer_evidence = Vec.new()
+    let excluded: Vec<bool> = Vec.filled(lines.len(), false)
+    if frontmatter_close is .Some(close_idx) {
+        excluded[0] = true
+        excluded[close_idx] = true
+    }
+    for block in blocks {
+        if block.exclude {
+            let i = block.start
+            while i <= block.end {
+                excluded[i] = true
+                i += 1
+            }
+        }
+    }
+    for index in 0..lines.len() {
+        if !excluded[index] {
+            let line = lines[index]
+            let bytes = data[line.start..line.end]
+            outer_evidence.push_bytes(bytes)
+            outer_evidence.push('\n')
+        }
+    }
+    let cursor = 0u64
+    for block in blocks {
+        if block.start > cursor {
+            segments.push(RawSegment {
+                start_line: lines[cursor].number,
+                end_line: lines[block.start - 1].number,
+                kind: .Outer,
+                hint: .None,
+                bytes: Vec.new(),
+            })
+        }
+        let bytes = Vec.new()
+        append_lines(mut bytes, data, lines, block.start, block.end)
+        segments.push(RawSegment {
+            start_line: lines[block.start].number,
+            end_line: lines[block.end].number,
+            kind: block.kind,
+            hint: block.hint,
+            bytes,
+        })
+        cursor = block.end + 1
+    }
+    if cursor < lines.len() {
+        segments.push(RawSegment {
+            start_line: lines[cursor].number,
+            end_line: lines[lines.len() - 1].number,
+            kind: .Outer,
+            hint: .None,
+            bytes: Vec.new(),
+        })
+    }
+    let has_embedded = for block in blocks {
+        if block.kind != .Outer {
+            break true
+        }
+    } else {
+        false
+    }
+    Segmentation {
+        segments,
+        outer_evidence,
+        has_embedded,
+        markdown_fence,
+        html_embed,
+        yaml_frontmatter,
+    }
+}

@@ -1,0 +1,11 @@
+SELECT c.name, SUM(o.total) AS revenue
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id
+WHERE o.created_at BETWEEN '2026-01-01' AND '2026-03-31'
+GROUP BY c.name
+HAVING SUM(o.total) > 100
+ORDER BY revenue DESC;
+
+UPDATE customers
+SET active = 1
+WHERE last_login > CURRENT_DATE - 30;

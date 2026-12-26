@@ -1,0 +1,203 @@
+namespace fintax.less
+
+// Substring search & filter engine supporting CaseMode (Sensitive, Smart, Ignore)
+// and less-style `!` inversion (`!foo` inverts, `\!foo` searches literal `!foo`).
+
+priv fn has_uppercase(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn effective_ignore_case(pattern: str, mode: CaseMode) -> bool {
+    match mode {
+        .Sensitive => false,
+        .Ignore => true,
+        .Smart => !has_uppercase(pattern),
+    }
+}
+
+pub fn parse_search_query(input: str) -> (bool, str) {
+    if input.starts_with("\\!") {
+        return (false, input[1..].clone())
+    }
+    if input.starts_with("!") {
+        return (true, input[1..].clone())
+    }
+    (false, input.clone())
+}
+
+pub fn find_matches_in_rows(
+    rows: [Row],
+    visible_indices: Option<[u64]>,
+    query: str,
+    case_mode: CaseMode,
+) -> (bool, Vec<SearchMatch>) {
+    let parsed = parse_search_query(query)
+    let inverted = parsed.0
+    let pattern = parsed.1
+    let matches: Vec<SearchMatch> = Vec.new()
+    if pattern.len() == 0 {
+        return (inverted, matches)
+    }
+    let icase = effective_ignore_case(pattern, case_mode)
+    let needle = if icase { to_lower_ascii(pattern) } else { pattern.clone() }
+    let nlen = needle.len()
+
+    let count = if visible_indices is .Some(vis) { vis.len() } else { rows.len() }
+    let disp = 0u64
+    while disp < count {
+        let real_idx = if visible_indices is .Some(vis) { vis[disp] } else { disp }
+        if real_idx < rows.len() {
+            let text = row_plain_text(rows[real_idx])
+            let hay = if icase { to_lower_ascii(text) } else { text.clone() }
+            if inverted {
+                let found = hay.find(needle) catch { NotFound { .. } => hay.len() }
+                if found >= hay.len() {
+                    matches.push(SearchMatch {
+                        row: disp,
+                        byte_start: 0,
+                        byte_end: text.len(),
+                    })
+                }
+            } else {
+                let pos = 0u64
+                while pos + nlen <= hay.len() {
+                    let found = hay.find_from(needle, pos) catch { NotFound { .. } => hay.len() }
+                    if found >= hay.len() {
+                        break
+                    }
+                    matches.push(SearchMatch {
+                        row: disp,
+                        byte_start: found,
+                        byte_end: found + nlen,
+                    })
+                    pos = found + nlen
+                }
+            }
+        }
+        disp += 1
+    }
+    (inverted, matches)
+}
+
+pub fn filter_rows_by_query(
+    rows: [Row],
+    query: str,
+    case_mode: CaseMode,
+) -> (bool, Vec<u64>) {
+    let parsed = parse_search_query(query)
+    let inverted = parsed.0
+    let pattern = parsed.1
+    let visible: Vec<u64> = Vec.new()
+    let icase = effective_ignore_case(pattern, case_mode)
+    let needle = if icase { to_lower_ascii(pattern) } else { pattern.clone() }
+
+    let idx = 0u64
+    while idx < rows.len() {
+        let text = row_plain_text(rows[idx])
+        let matched = if needle.len() == 0 {
+            true
+        } else {
+            let hay = if icase { to_lower_ascii(text) } else { text.clone() }
+            let found = hay.find(needle) catch { NotFound { .. } => hay.len() }
+            found < hay.len()
+        }
+        if matched != inverted {
+            visible.push(idx)
+        }
+        idx += 1
+    }
+    (inverted, visible)
+}
+
+pub fn next_match_index(
+    matches: [SearchMatch],
+    current: Option<u64>,
+    top_row: u64,
+    direction: SearchDirection,
+) -> Option<u64> {
+    if matches.len() == 0 {
+        return .None
+    }
+    if current is .Some(idx) && idx < matches.len() {
+        return match direction {
+            .Forward => .Some((idx + 1) % matches.len()),
+            .Backward => {
+                if idx == 0 {
+                    .Some(matches.len() - 1)
+                } else {
+                    .Some(idx - 1)
+                }
+            },
+        }
+    }
+    match direction {
+        .Forward => {
+            let i = 0u64
+            while i < matches.len() {
+                if matches[i].row >= top_row {
+                    return .Some(i)
+                }
+                i += 1
+            }
+            .Some(0)
+        },
+        .Backward => {
+            let i = matches.len()
+            while i > 0 {
+                i -= 1
+                if matches[i].row <= top_row {
+                    return .Some(i)
+                }
+            }
+            .Some(matches.len() - 1)
+        },
+    }
+}
+
+pub fn row_match_spans(
+    matches: [SearchMatch],
+    display_row: u64,
+    current: Option<u64>,
+    current_only: bool,
+) -> Vec<(u64, u64, bool)> {
+    let spans: Vec<(u64, u64, bool)> = Vec.new()
+    let i = 0u64
+    while i < matches.len() {
+        let m = matches[i]
+        if m.row == display_row {
+            let is_active = if current is .Some(c) { c == i } else { false }
+            if !current_only || is_active {
+                spans.push((m.byte_start, m.byte_end, is_active))
+            }
+        }
+        i += 1
+    }
+    spans
+}

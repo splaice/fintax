@@ -1,0 +1,227 @@
+namespace fintax.less
+
+@derive(Copy, Eq)
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+@derive(Copy, Eq)
+pub struct Style {
+    pub fg: Option<Rgb>,
+    pub bg: Option<Rgb>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+}
+
+@derive(Copy, Eq)
+pub struct Theme {
+    pub bg: Rgb,
+    pub bg_raised: Rgb,
+    pub bg_selected: Rgb,
+    pub bg_field: Rgb,
+    pub selection: Rgb,
+    pub border: Rgb,
+    pub text: Rgb,
+    pub dim: Rgb,
+    pub faint: Rgb,
+    pub accent: Rgb,
+    pub mirror: Rgb,
+    pub ok: Rgb,
+    pub warn: Rgb,
+    pub danger: Rgb,
+}
+
+pub fn theme_grok_night() -> Theme {
+    Theme {
+        bg: Rgb { r: 22, g: 22, b: 24 },
+        bg_raised: Rgb { r: 30, g: 30, b: 33 },
+        bg_selected: Rgb { r: 48, g: 32, b: 42 },
+        bg_field: Rgb { r: 34, g: 34, b: 38 },
+        selection: Rgb { r: 92, g: 48, b: 74 },
+        border: Rgb { r: 58, g: 56, b: 60 },
+        text: Rgb { r: 232, g: 230, b: 226 },
+        dim: Rgb { r: 154, g: 150, b: 144 },
+        faint: Rgb { r: 108, g: 104, b: 99 },
+        accent: Rgb { r: 226, g: 120, b: 166 },
+        mirror: Rgb { r: 136, g: 176, b: 196 },
+        ok: Rgb { r: 126, g: 184, b: 146 },
+        warn: Rgb { r: 214, g: 176, b: 108 },
+        danger: Rgb { r: 216, g: 112, b: 118 },
+    }
+}
+
+pub fn style_fg(color: Rgb) -> Style {
+    Style {
+        fg: .Some(color),
+        bg: .None,
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+    }
+}
+
+pub fn style_fg_bg(fg: Rgb, bg: Rgb) -> Style {
+    Style {
+        fg: .Some(fg),
+        bg: .Some(bg),
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+    }
+}
+
+pub fn style_with_bg(style: Style, bg: Rgb) -> Style {
+    Style {
+        fg: style.fg,
+        bg: .Some(bg),
+        bold: style.bold,
+        italic: style.italic,
+        underline: style.underline,
+        strike: style.strike,
+    }
+}
+
+pub fn style_bold(color: Rgb) -> Style {
+    Style {
+        fg: .Some(color),
+        bg: .None,
+        bold: true,
+        italic: false,
+        underline: false,
+        strike: false,
+    }
+}
+
+pub fn theme_mark_style(theme: Theme, mark: Mark) -> Style {
+    match mark {
+        .Body => style_fg(theme.text),
+        .CodeBlock => style_fg(theme.text),
+        .Strong => style_bold(theme.text),
+        .Emphasis => Style {
+            fg: .Some(theme.text),
+            bg: .None,
+            bold: false,
+            italic: true,
+            underline: false,
+            strike: false,
+        },
+        .StrongEmphasis => Style {
+            fg: .Some(theme.text),
+            bg: .None,
+            bold: true,
+            italic: true,
+            underline: false,
+            strike: false,
+        },
+        .Code => style_fg_bg(theme.mirror, theme.bg_field),
+        .CodeKeyword => style_fg(theme.accent),
+        .CodeString => style_fg(theme.ok),
+        .CodeComment => Style {
+            fg: .Some(theme.faint),
+            bg: .None,
+            bold: false,
+            italic: true,
+            underline: false,
+            strike: false,
+        },
+        .CodeNumber => style_fg(theme.warn),
+        .CodeType => style_fg(theme.mirror),
+        .CodeDiffAdd => style_fg(theme.ok),
+        .CodeDiffDel => style_fg(theme.danger),
+        .H1 => style_bold(theme.accent),
+        .H2 => style_bold(theme.text),
+        .H3 => style_fg(theme.accent),
+        .H4 => style_bold(theme.dim),
+        .Link => Style {
+            fg: .Some(theme.accent),
+            bg: .None,
+            bold: false,
+            italic: false,
+            underline: true,
+            strike: false,
+        },
+        .Dim => style_fg(theme.dim),
+        .Faint => style_fg(theme.faint),
+        .Strike => Style {
+            fg: .Some(theme.dim),
+            bg: .None,
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: true,
+        },
+        .Rule => style_fg(theme.border),
+        .TaskDone => style_fg(theme.ok),
+        .TaskTodo => style_fg(theme.dim),
+        .DividerRange => style_fg(theme.mirror),
+        .DividerRule => style_fg(theme.border),
+        .DividerLang => style_bold(theme.accent),
+    }
+}
+
+pub fn theme_search_style(theme: Theme, active: bool) -> Style {
+    if active {
+        Style {
+            fg: .Some(theme.bg),
+            bg: .Some(theme.warn),
+            bold: true,
+            italic: false,
+            underline: false,
+            strike: false,
+        }
+    } else {
+        style_fg_bg(theme.warn, theme.bg_selected)
+    }
+}
+
+pub fn push_ansi_fg(mut out: std.bytes.Bytes, color: Rgb) {
+    out.push_str("\x1b[38;2;")
+    out.push_u64(color.r.to_u64())
+    out.push_byte(';')
+    out.push_u64(color.g.to_u64())
+    out.push_byte(';')
+    out.push_u64(color.b.to_u64())
+    out.push_byte('m')
+}
+
+pub fn push_ansi_bg(mut out: std.bytes.Bytes, color: Rgb) {
+    out.push_str("\x1b[48;2;")
+    out.push_u64(color.r.to_u64())
+    out.push_byte(';')
+    out.push_u64(color.g.to_u64())
+    out.push_byte(';')
+    out.push_u64(color.b.to_u64())
+    out.push_byte('m')
+}
+
+pub fn push_ansi_reset(mut out: std.bytes.Bytes) {
+    out.push_str("\x1b[0m")
+}
+
+pub fn push_ansi_style(mut out: std.bytes.Bytes, style: Style) {
+    push_ansi_reset(mut out)
+    if style.fg is .Some(fg) {
+        push_ansi_fg(mut out, fg)
+    }
+    if style.bg is .Some(bg) {
+        push_ansi_bg(mut out, bg)
+    }
+    if style.bold {
+        out.push_str("\x1b[1m")
+    }
+    if style.italic {
+        out.push_str("\x1b[3m")
+    }
+    if style.underline {
+        out.push_str("\x1b[4m")
+    }
+    if style.strike {
+        out.push_str("\x1b[9m")
+    }
+}

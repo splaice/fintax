@@ -1,0 +1,189 @@
+namespace fintax.less
+
+fn join_pieces(pieces: [Piece]) -> str {
+    let out = ""
+    for p in pieces {
+        out.push(p.text)
+    }
+    out
+}
+
+test "highlight_line preserves input byte-for-byte for all 25 languages" {
+    let samples: [(fintax.Language, str); 25] = [
+        (.Plain, "Hello plain world 123"),
+        (.Rust, "pub fn count(x: usize) -> Result<u64, String> { let n = 42; // ok"),
+        (.Python, "def f(x: int) -> str: return f'val={x}' # comment"),
+        (.Javascript, "export async function go(a = 1) { return `hi $${a}`; } // end"),
+        (.Go, "func Record(ctx context.Context) error { return nil } // ok"),
+        (.C, "#include <stdint.h> /* c */ uint32_t x = 0x10u;"),
+        (.Java, "public final class Demo { private int count = 10; }"),
+        (.Csharp, "public sealed record Span(string Lang, int Start);"),
+        (.Swift, "struct Span: Codable { let count: Int = 7 }"),
+        (.Kotlin, "data class Span(val lang: String, val start: Int)"),
+        (.Ruby, "def render(name) @name = :ok; \"hi #{name}\" end # rb"),
+        (.Php, "<?php $$count = 42; echo \"ok\"; ?>"),
+        (.Lua, "local function add(a, b) return a + b end -- lua"),
+        (.Sql, "SELECT id, COUNT(*) FROM items WHERE active = 1 -- sql"),
+        (.Yaml, "version: 0.2.0 # yaml"),
+        (.Toml, "max_width = 100 # toml"),
+        (.Markdown, "- **bold** item with `code`"),
+        (.Shell, "export TARGET=\"$${1:-demo}\" # sh"),
+        (.Json, "{\"classes\": 25, \"ok\": true}"),
+        (.Html, "<main class=\"box\">Hello</main> <!-- html -->"),
+        (.Css, ".divider { color: #e278a6; padding: 4px; }"),
+        (.Ini, "line_numbers = yes ; ini"),
+        (.Make, "$$(TARGET): src/main.c # build"),
+        (.Docker, "FROM alpine:3.20 AS runtime # base"),
+        (.Diff, "+    let segments = app.segment_count();"),
+    ]
+    for pair in samples {
+        let pieces = highlight_line(pair.0, pair.1)
+        assert(join_pieces(pieces) == pair.1)
+        assert(pieces.len() > 0)
+    }
+}
+
+test "divider row does not occupy line number and aligns range left and lang right" {
+    let row = make_divider_row(20, 36, fintax.Language.Rust, 60)
+    assert(row.is_divider)
+    assert(row.source_line == 0)
+    assert(row.divider_range == "20-36")
+    assert(row.divider_lang == "rust")
+    let plain = row_plain_text(row)
+    assert(plain.starts_with("20-36 "))
+    assert(plain.ends_with(" rust"))
+    assert(plain.contains("─"))
+    assert(display_width(plain) == 60)
+}
+
+test "render_document emits dividers and preserves source line numbers" {
+    let doc_text = "# Demo\n\n```rust\nfn main() {\n    let x = 1;\n}\n```\n\n```python\ndef add(a, b):\n    return a + b\n```\n"
+    let rendered = render_document(
+        .Some("demo.md"),
+        doc_text,
+        RenderOptions { width: 80, wrap: true, raw: false },
+    )
+    assert(rendered.primary_language == fintax.Language.Markdown)
+    assert(rendered.total_source_lines == 12)
+    assert(rendered.headings.len() == 1)
+    assert(rendered.headings[0].text == "Demo")
+
+    let saw_rust_div = false
+    let saw_py_div = false
+    let max_line = 0u64
+    for row in rendered.rows {
+        if row.is_divider {
+            assert(row.source_line == 0)
+            if row.divider_lang == "rust" {
+                saw_rust_div = true
+                assert(row.divider_range == "4-6")
+            }
+            if row.divider_lang == "python" {
+                saw_py_div = true
+                assert(row.divider_range == "10-11")
+            }
+        } else if row.source_line > max_line {
+            max_line = row.source_line
+        }
+    }
+    assert(saw_rust_div)
+    assert(saw_py_div)
+    assert(max_line == 12)
+}
+
+test "showcase.md covers all 25 fintax languages" {
+    let text = provide { std.sys.Host } {
+        try {
+            std.sys.Fs.read_text("examples/showcase.md")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                "io-error"
+            },
+            std.Malformed { .. } => {
+                assert(false)
+                "malformed"
+            },
+        }
+    }
+    assert(text.len() > 0)
+    let rendered = render_document(
+        .Some("examples/showcase.md"),
+        text,
+        RenderOptions { width: 80, wrap: true, raw: false },
+    )
+    let seen: Vec<bool> = Vec.filled(25, false)
+    for seg in rendered.segments {
+        let idx = fintax.language_index(seg.language)
+        seen[idx] = true
+    }
+    let count = 0u64
+    for flag in seen {
+        if flag {
+            count += 1
+        }
+    }
+    assert(count == 25)
+}
+
+test "cli parse_args supports mess and less flags" {
+    let opts = parse_args(["-SiF", "--width=90", "+42", "examples/showcase.md"]) catch {
+        CliError { .. } => {
+            assert(false)
+            cli_options_default()
+        },
+    }
+    assert(opts.line_numbers)
+    assert(opts.chop_long_lines)
+    assert(opts.case_mode == .Smart)
+    assert(opts.quit_if_one_screen)
+    assert(opts.max_width == .Some(90))
+    assert(opts.files.len() == 1)
+    assert(opts.files[0] == "examples/showcase.md")
+
+    let opts2 = parse_args(["--no-line-numbers", "-I", "--raw", "-"]) catch {
+        CliError { .. } => {
+            assert(false)
+            cli_options_default()
+        },
+    }
+    assert(!opts2.line_numbers)
+    assert(opts2.case_mode == .Ignore)
+    assert(opts2.raw_mode)
+    assert(opts2.stdin)
+}
+
+test "search and filter honor case modes and inversion" {
+    let r0 = Row {
+        pieces: [piece_new("Hello Rust", .Body)],
+        band: false,
+        source_line: 1,
+        wrapped: false,
+        is_divider: false,
+        divider_range: "",
+        divider_lang: "",
+    }
+    let r1 = Row {
+        pieces: [piece_new("hello python", .Body)],
+        band: false,
+        source_line: 2,
+        wrapped: false,
+        is_divider: false,
+        divider_range: "",
+        divider_lang: "",
+    }
+    let rows = [move r0, move r1]
+
+    let smart_lower = find_matches_in_rows(rows, .None, "hello", .Smart)
+    assert(!smart_lower.0)
+    assert(smart_lower.1.len() == 2)
+
+    let smart_upper = find_matches_in_rows(rows, .None, "Hello", .Smart)
+    assert(smart_upper.1.len() == 1)
+    assert(smart_upper.1[0].row == 0)
+
+    let inv = filter_rows_by_query(rows, "!python", .Ignore)
+    assert(inv.0)
+    assert(inv.1.len() == 1)
+    assert(inv.1[0] == 0)
+}

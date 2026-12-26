@@ -19,6 +19,7 @@ just build
 ./target/blood/fintax --json --top 3 path/to/file
 ./target/blood/fintax --content-only --top 3 path/to/file
 ./target/blood/fintax --segments path/to/file
+./target/blood/fintax --less examples/showcase.md
 cat mystery | ./target/blood/fintax -
 ```
 
@@ -37,6 +38,19 @@ Add `fintax` as a Blood dependency in `package.blood`, then call `fintax.detect(
 `Detection` carries `language`, `confidence`, `content_confidence`, and `sufficient_content`; `Analysis.segments` carries line ranges, kind, hint, language, confidence, and model confidence.
 
 `Detection.language` falls back to `Language.Plain` when the model is uncertain. `Detection.confidence` is the calibrated confidence for the selected language, combining calibrated model probability with separate rule/hint evidence. `Detection.content_confidence` is the calibrated model probability for that language alone, so hints and structural rules do not masquerade as statistical certainty. `Analysis.segments` partitions the input into outer/code/comment/string regions with line ranges, structural hints and per-region confidence.
+
+## Built-in Pager (`--less`)
+
+`fintax --less` opens the built-in multi-syntax terminal pager (ported from `mess`). It displays left-side line numbers and inserts a horizontal syntax divider before each detected segment (without occupying a line number), with the segment's line range left-justified and the `fintax`-detected language right-justified.
+
+An example Markdown document covering all 25 languages supported by `fintax` ships at `examples/showcase.md`:
+
+```sh
+just build
+./target/blood/fintax --less examples/showcase.md
+```
+
+Pager options (such as `-S`, `--width N`, `--raw`, `-F`, `--no-line-numbers`, `+N`, `+/pattern`, `-`) can be passed alongside `--less`. When piped (non-TTY) or invoked with `-F` on a one-screen file, `fintax --less` emits truecolor GrokNight ANSI output.
 
 ### Minimum content
 

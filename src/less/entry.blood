@@ -1,0 +1,226 @@
+namespace fintax.less
+
+priv const MAX_READ_BYTES: u64 = 16 * 1024 * 1024
+
+priv fn has_nul_byte(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind == .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn load_file(path: str) -> Option<DocSource> needs { std.sys.Fs, std.sys.Stdio } {
+    if path_is_dir(path) {
+        std.sys.Stdio.eprintln("fintax --less: $path: is a directory")
+        return .None
+    }
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { kind: k, path: p } => {
+            let err = std.sys.IoError { kind: k, path: p }
+            std.sys.Stdio.eprintln("fintax --less: cannot read $path: ${std.text.show(err)}")
+            .None
+        },
+    }
+    if bytes_opt is .None {
+        return .None
+    }
+    let bytes = bytes_opt ?? Vec.new()
+    if has_nul_byte(bytes) {
+        std.sys.Stdio.eprintln("fintax --less: $path appears to be binary (contains NUL bytes)")
+        return .None
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("fintax --less: $path is not valid UTF-8")
+            .None
+        },
+    }
+    if text_opt is .Some(text) {
+        return .Some(doc_source_new(.Some(path.clone()), path, text))
+    }
+    .None
+}
+
+priv fn load_stdin() -> Option<DocSource> needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(0) {
+        std.sys.Stdio.eprintln("fintax --less: --stdin expects piped input")
+        return .None
+    }
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Stdio.read_all_bytes(MAX_READ_BYTES)?)
+    } catch {
+        std.sys.IoError { kind: k, path: p } => {
+            let err = std.sys.IoError { kind: k, path: p }
+            std.sys.Stdio.eprintln("fintax --less: cannot read stdin: ${std.text.show(err)}")
+            .None
+        },
+    }
+    if bytes_opt is .None {
+        return .None
+    }
+    let buf = bytes_opt ?? std.bytes.Bytes.new()
+    if has_nul_byte(buf.view_of()) {
+        std.sys.Stdio.eprintln("fintax --less: stdin appears to be binary (contains NUL bytes)")
+        return .None
+    }
+    let text_opt: Option<str> = try {
+        .Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("fintax --less: stdin is not valid UTF-8")
+            .None
+        },
+    }
+    if text_opt is .Some(text) {
+        return .Some(doc_source_new(.None, "<stdin>", text))
+    }
+    .None
+}
+
+priv fn write_ansi_output(opts: CliOptions, docs: [DocSource], width: u64) -> u8 needs { std.sys.Stdio } {
+    let eff_w = if opts.max_width is .Some(mw) {
+        std.num.min(width, mw)
+    } else {
+        width
+    }
+    let eff_w = std.num.max(eff_w, 20u64)
+    let wrap = !opts.chop_long_lines
+    let theme = theme_grok_night()
+    let i = 0u64
+    while i < docs.len() {
+        if i > 0 {
+            let _ = try {
+                let _ = std.sys.Stdio.write_out_or_broken_pipe("\n")?
+            } catch {
+                std.sys.IoError { .. } => return 1,
+            }
+        }
+        let doc = docs[i]
+        let path_copy: Option<str> = match doc.path {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        }
+        let rendered = render_document(
+            path_copy,
+            doc.raw_text,
+            RenderOptions { width: eff_w, wrap, raw: opts.raw_mode },
+        )
+        let ansi = render_ansi(rendered, theme, opts.line_numbers, eff_w)
+        let ok = try {
+            std.sys.Stdio.write_out_or_broken_pipe(ansi)?
+        } catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        if !ok {
+            return 0
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
+    let opts_opt: Option<CliOptions> = try {
+        .Some(parse_args(args)?)
+    } catch {
+        CliError { message: msg } => {
+            std.sys.Stdio.eprintln("fintax --less: $msg")
+            .None
+        },
+    }
+    if opts_opt is .None {
+        return 1
+    }
+    let opts = opts_opt ?? cli_options_default()
+
+    if opts.show_help {
+        let _ = try {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(usage_text())?
+        } catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    if opts.show_version {
+        let _ = try {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe("${version_text()}\n")?
+        } catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    if opts.files.len() == 0 && !opts.stdin {
+        std.sys.Stdio.eprintln("fintax --less: no input files given\nTry `fintax --less --help` for usage.")
+        return 1
+    }
+
+    let docs: Vec<DocSource> = Vec.new()
+    for path in opts.files {
+        let loaded = load_file(path)
+        if loaded is .Some(doc) {
+            docs.push(move doc)
+        } else {
+            return 1
+        }
+    }
+    if docs.len() == 0 && opts.stdin {
+        let loaded = load_stdin()
+        if loaded is .Some(doc) {
+            docs.push(move doc)
+        } else {
+            return 1
+        }
+    }
+    if docs.len() == 0 {
+        std.sys.Stdio.eprintln("fintax --less: nothing to display")
+        return 1
+    }
+
+    let dims = query_terminal_size()
+    let stdout_is_tty = std.sys.Stdio.is_tty(1)
+
+    // -F: print directly and exit if single document fits on one screen
+    if opts.quit_if_one_screen && docs.len() == 1 {
+        let eff_w = if opts.max_width is .Some(mw) { std.num.min(dims.0, mw) } else { dims.0 }
+        let eff_w = std.num.max(eff_w, 20u64)
+        let path_copy: Option<str> = match docs[0].path {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        }
+        let rendered = render_document(
+            path_copy,
+            docs[0].raw_text,
+            RenderOptions { width: eff_w, wrap: !opts.chop_long_lines, raw: opts.raw_mode },
+        )
+        if rendered.rows.len() + 1 <= dims.1 {
+            let ansi = render_ansi(rendered, theme_grok_night(), opts.line_numbers, eff_w)
+            let _ = try {
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(ansi)?
+            } catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        }
+    }
+
+    if !stdout_is_tty {
+        return write_ansi_output(opts, docs, dims.0)
+    }
+
+    run_interactive_pager(move opts, move docs)
+}

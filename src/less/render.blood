@@ -1,0 +1,474 @@
+namespace fintax.less
+
+// Renders a document using fintax.analyze_with_hints:
+// - Inserts a horizontal syntax divider row before every detected segment.
+//   The divider row does NOT occupy a source line number (source_line == 0),
+//   shows the line range (e.g. "20-36") left-justified, horizontal rules `─`
+//   across the middle, and the detected language name (e.g. "rust")
+//   right-justified.
+// - Renders Markdown outer segments with GrokNight headings, blockquotes,
+//   lists, task items, and inline styling, while highlighting all 25 fintax
+//   languages in code segments (and in raw or non-Markdown files).
+
+priv fn split_source_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    if text.len() == 0 {
+        return lines
+    }
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            let end = i
+            if end > start && text.byte(end - 1) == '\r' {
+                end -= 1
+            }
+            lines.push(text[start..end].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < text.len() {
+        let end = text.len()
+        if end > start && text.byte(end - 1) == '\r' {
+            end -= 1
+        }
+        lines.push(text[start..end].clone())
+    }
+    lines
+}
+
+pub fn make_divider_row(start_line: u32, end_line: u32, lang: fintax.Language, width: u64) -> Row {
+    let range_text = if start_line == end_line {
+        "$start_line"
+    } else {
+        "$start_line-$end_line"
+    }
+    let lang_text = fintax.language_name(lang)
+    let pieces = build_divider_pieces(range_text, lang_text, width)
+    Row {
+        pieces,
+        band: false,
+        source_line: 0,
+        wrapped: false,
+        is_divider: true,
+        divider_range: range_text,
+        divider_lang: lang_text,
+    }
+}
+
+pub fn build_divider_pieces(range_text: str, lang_text: str, width: u64) -> Vec<Piece> {
+    let left_label = "$range_text "
+    let right_label = " $lang_text"
+    let left_w = display_width(left_label)
+    let right_w = display_width(right_label)
+    let total_w = std.num.max(width, left_w + right_w + 1)
+    let fill_w = total_w - left_w - right_w
+    let rule = ""
+    let k = 0u64
+    while k < fill_w {
+        rule.push("─")
+        k += 1
+    }
+    let pieces: Vec<Piece> = Vec.new()
+    pieces.push(piece_new(left_label, .DividerRange))
+    pieces.push(piece_new(rule, .DividerRule))
+    pieces.push(piece_new(right_label, .DividerLang))
+    pieces
+}
+
+priv fn parse_atx_heading(line: str) -> Option<(u8, str)> {
+    let i = 0u64
+    while i < line.len() && i < 3 && line.byte(i) == ' ' {
+        i += 1
+    }
+    let hashes = 0u64
+    while i + hashes < line.len() && hashes < 6 && line.byte(i + hashes) == '#' {
+        hashes += 1
+    }
+    if hashes == 0 {
+        return .None
+    }
+    let after = i + hashes
+    if after < line.len() && line.byte(after) != ' ' && line.byte(after) != '\t' {
+        return .None
+    }
+    let text = line[after..].trim()
+    .Some((hashes.to_u8(), text))
+}
+
+priv fn heading_mark(level: u8) -> Mark {
+    if level <= 1 {
+        .H1
+    } else if level == 2 {
+        .H2
+    } else if level == 3 {
+        .H3
+    } else {
+        .H4
+    }
+}
+
+priv fn is_fence_or_rule_line(trimmed: str) -> bool {
+    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        return true
+    }
+    if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+        return true
+    }
+    false
+}
+
+priv fn parse_inline_md(text: str, base_mark: Mark) -> Vec<Piece> {
+    let pieces: Vec<Piece> = Vec.new()
+    let n = text.len()
+    let i = 0u64
+    let plain_start = 0u64
+    while i < n {
+        let b = text.byte(i)
+        // Inline code `...`
+        if b == '`' {
+            let close = text.find_from("`", i + 1) catch { NotFound { .. } => n }
+            if close < n {
+                if i > plain_start {
+                    pieces.push(piece_new(text[plain_start..i].clone(), base_mark))
+                }
+                pieces.push(piece_new(text[i + 1..close].clone(), .Code))
+                i = close + 1
+                plain_start = i
+                continue
+            }
+        }
+        // Bold **...**
+        if b == '*' && i + 1 < n && text.byte(i + 1) == '*' {
+            let close = text.find_from("**", i + 2) catch { NotFound { .. } => n }
+            if close < n && close > i + 2 {
+                if i > plain_start {
+                    pieces.push(piece_new(text[plain_start..i].clone(), base_mark))
+                }
+                pieces.push(piece_new(text[i + 2..close].clone(), .Strong))
+                i = close + 2
+                plain_start = i
+                continue
+            }
+        }
+        // Strikethrough ~~...~~
+        if b == '~' && i + 1 < n && text.byte(i + 1) == '~' {
+            let close = text.find_from("~~", i + 2) catch { NotFound { .. } => n }
+            if close < n && close > i + 2 {
+                if i > plain_start {
+                    pieces.push(piece_new(text[plain_start..i].clone(), base_mark))
+                }
+                pieces.push(piece_new(text[i + 2..close].clone(), .Strike))
+                i = close + 2
+                plain_start = i
+                continue
+            }
+        }
+        // Emphasis *...*
+        if b == '*' && (i + 1 < n && text.byte(i + 1) != ' ' && text.byte(i + 1) != '*') {
+            let close = text.find_from("*", i + 1) catch { NotFound { .. } => n }
+            if close < n && close > i + 1 {
+                if i > plain_start {
+                    pieces.push(piece_new(text[plain_start..i].clone(), base_mark))
+                }
+                pieces.push(piece_new(text[i + 1..close].clone(), .Emphasis))
+                i = close + 1
+                plain_start = i
+                continue
+            }
+        }
+        // Link [label](url)
+        if b == '[' {
+            let close_br = text.find_from("](", i + 1) catch { NotFound { .. } => n }
+            if close_br < n {
+                let close_par = text.find_from(")", close_br + 2) catch { NotFound { .. } => n }
+                if close_par < n {
+                    if i > plain_start {
+                        pieces.push(piece_new(text[plain_start..i].clone(), base_mark))
+                    }
+                    pieces.push(piece_new(text[i + 1..close_br].clone(), .Link))
+                    i = close_par + 1
+                    plain_start = i
+                    continue
+                }
+            }
+        }
+        let d = std.text.decode_char(text, i)
+        let step = std.num.max(d.len, 1u64)
+        i = std.num.min(i + step, n)
+    }
+    if plain_start < n {
+        pieces.push(piece_new(text[plain_start..n].clone(), base_mark))
+    }
+    pieces
+}
+
+priv fn render_markdown_line(line: str, width: u64) -> Vec<Piece> {
+    let trimmed = line.trim()
+    if trimmed.len() == 0 {
+        return Vec.new()
+    }
+    if is_fence_or_rule_line(trimmed) {
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            let rule = ""
+            let k = 0u64
+            let w = std.num.min(width, 40u64)
+            while k < w {
+                rule.push("─")
+                k += 1
+            }
+            return [piece_new(rule, .Rule)]
+        }
+        return [piece_new(line, .Faint)]
+    }
+    if parse_atx_heading(line) is .Some(h) {
+        return parse_inline_md(h.1, heading_mark(h.0))
+    }
+    if trimmed.starts_with("> ") || trimmed == ">" {
+        let rest = if trimmed.len() > 2 { trimmed[2..] } else { "" }
+        let out: Vec<Piece> = Vec.new()
+        out.push(piece_new("┃ ", .Rule))
+        for p in parse_inline_md(rest, .Dim) {
+            out.push(piece_new(p.text, p.mark))
+        }
+        return out
+    }
+    // Task list items
+    if trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") {
+        let out: Vec<Piece> = Vec.new()
+        out.push(piece_new("  ✓ ", .TaskDone))
+        for p in parse_inline_md(trimmed[6..], .Body) {
+            out.push(piece_new(p.text, p.mark))
+        }
+        return out
+    }
+    if trimmed.starts_with("- [ ] ") {
+        let out: Vec<Piece> = Vec.new()
+        out.push(piece_new("  ☐ ", .TaskTodo))
+        for p in parse_inline_md(trimmed[6..], .Body) {
+            out.push(piece_new(p.text, p.mark))
+        }
+        return out
+    }
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        let out: Vec<Piece> = Vec.new()
+        out.push(piece_new("  • ", .Dim))
+        for p in parse_inline_md(trimmed[2..], .Body) {
+            out.push(piece_new(p.text, p.mark))
+        }
+        return out
+    }
+    parse_inline_md(line, .Body)
+}
+
+priv fn emit_wrapped_pieces(
+    mut rows: Vec<Row>,
+    move pieces: Vec<Piece>,
+    source_line: u64,
+    band: bool,
+    width: u64,
+    wrap: bool,
+) {
+    if !wrap || width == 0 || pieces.len() == 0 {
+        rows.push(Row {
+            pieces,
+            band,
+            source_line,
+            wrapped: false,
+            is_divider: false,
+            divider_range: "",
+            divider_lang: "",
+        })
+        return
+    }
+    let current: Vec<Piece> = Vec.new()
+    let col = 0u64
+    let is_cont = false
+
+    for piece in pieces {
+        let text = piece.text
+        let mark = piece.mark
+        let i = 0u64
+        let seg_start = 0u64
+        while i < text.len() {
+            let d = std.text.decode_char(text, i)
+            let step = std.num.max(d.len, 1u64)
+            let cw = char_display_width(d.c)
+            if col > 0 && col + cw > width {
+                if i > seg_start {
+                    current.push(piece_new(text[seg_start..i].clone(), mark))
+                }
+                rows.push(Row {
+                    pieces: std.mem.take(mut current),
+                    band,
+                    source_line,
+                    wrapped: is_cont,
+                    is_divider: false,
+                    divider_range: "",
+                    divider_lang: "",
+                })
+                is_cont = true
+                col = 0
+                seg_start = i
+            }
+            col += cw
+            i = std.num.min(i + step, text.len())
+        }
+        if seg_start < text.len() {
+            current.push(piece_new(text[seg_start..text.len()].clone(), mark))
+        }
+    }
+
+    rows.push(Row {
+        pieces: current,
+        band,
+        source_line,
+        wrapped: is_cont,
+        is_divider: false,
+        divider_range: "",
+        divider_lang: "",
+    })
+}
+
+@derive(Copy, Eq)
+pub struct RenderOptions {
+    pub width: u64,
+    pub wrap: bool,
+    pub raw: bool,
+}
+
+pub fn render_document(
+    path: Option<str>,
+    src: str,
+    opts: RenderOptions,
+) -> RenderedDoc {
+    let width = opts.width
+    let wrap = opts.wrap
+    let raw = opts.raw
+    let lines = split_source_lines(src)
+    let total_source_lines = lines.len()
+    if lines.len() == 0 {
+        return rendered_doc_empty()
+    }
+    let effective_width = std.num.max(width, 20u64)
+    let analysis = fintax.analyze_with_hints(path, std.bytes.of_str(src))
+    let primary = analysis.detection.language
+    let rows: Vec<Row> = Vec.new()
+    let headings: Vec<Heading> = Vec.new()
+
+    for seg in analysis.segments {
+        // Horizontal syntax divider: does NOT occupy a line number.
+        rows.push(make_divider_row(seg.start_line, seg.end_line, seg.language, effective_width))
+
+        let line_no = seg.start_line.to_u64()
+        let end_no = std.num.min(seg.end_line.to_u64(), total_source_lines)
+        while line_no <= end_no {
+            let line_text = lines[line_no - 1]
+            let is_md_outer = !raw && seg.kind == .Outer && seg.language == .Markdown
+            if is_md_outer {
+                if parse_atx_heading(line_text) is .Some(h) {
+                    headings.push(Heading {
+                        level: h.0,
+                        text: h.1,
+                        rendered_row: rows.len(),
+                        source_line: line_no,
+                    })
+                }
+                let pieces = render_markdown_line(line_text, effective_width)
+                emit_wrapped_pieces(mut rows, move pieces, line_no, false, effective_width, wrap)
+            } else {
+                if raw && primary == .Markdown {
+                    if parse_atx_heading(line_text) is .Some(h) {
+                        headings.push(Heading {
+                            level: h.0,
+                            text: h.1,
+                            rendered_row: rows.len(),
+                            source_line: line_no,
+                        })
+                    }
+                }
+                let pieces = highlight_line(seg.language, line_text)
+                let band = seg.kind == .Code
+                emit_wrapped_pieces(mut rows, move pieces, line_no, band, effective_width, wrap)
+            }
+            line_no += 1
+        }
+    }
+
+    RenderedDoc {
+        rows,
+        headings,
+        segments: analysis.segments,
+        primary_language: primary,
+        total_source_lines,
+    }
+}
+
+pub fn gutter_digits(total_lines: u64) -> u64 {
+    let s = "${std.num.max(total_lines, 1u64)}"
+    std.num.max(s.len(), 3u64)
+}
+
+pub fn render_ansi(doc: RenderedDoc, theme: Theme, line_numbers: bool, width: u64) -> str {
+    let digits = gutter_digits(doc.total_source_lines)
+    let out = std.bytes.Bytes.new()
+
+    for row in doc.rows {
+        if line_numbers {
+            push_ansi_reset(mut out)
+            if row.source_line > 0 && !row.wrapped && !row.is_divider {
+                let num_s = "${row.source_line}"
+                let pad = if digits > num_s.len() { digits - num_s.len() } else { 0u64 }
+                push_ansi_fg(mut out, theme.faint)
+                let p = 0u64
+                while p < pad {
+                    out.push_byte(' ')
+                    p += 1
+                }
+                out.push_str(num_s)
+            } else {
+                let p = 0u64
+                while p < digits {
+                    out.push_byte(' ')
+                    p += 1
+                }
+            }
+            push_ansi_fg(mut out, theme.border)
+            out.push_str(" │ ")
+            push_ansi_reset(mut out)
+        }
+
+        let used = 0u64
+        for piece in row.pieces {
+            if piece.text.len() == 0 {
+                continue
+            }
+            used += display_width(piece.text)
+            let style = theme_mark_style(theme, piece.mark)
+            if row.band {
+                style = style_with_bg(style, theme.bg_field)
+            }
+            push_ansi_style(mut out, style)
+            out.push_str(piece.text)
+        }
+        if row.band && width > used {
+            push_ansi_reset(mut out)
+            push_ansi_bg(mut out, theme.bg_field)
+            let pad = width - used
+            let p = 0u64
+            while p < pad {
+                out.push_byte(' ')
+                p += 1
+            }
+        }
+        push_ansi_reset(mut out)
+        out.push_byte('\n')
+    }
+
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "(invalid utf-8)\n",
+    }
+}

@@ -1,0 +1,1129 @@
+namespace fintax.less
+
+// Line-local syntax highlighter supporting all 25 languages detected by fintax.
+// Hard invariant: concatenating all returned Piece.text values reproduces `line`
+// byte-for-byte.
+
+priv struct Emitter {
+    pieces: Vec<Piece>,
+}
+
+priv fn emitter_new() -> Emitter {
+    Emitter { pieces: Vec.new() }
+}
+
+priv fn emitter_push_span(mut em: Emitter, line: str, start: u64, end: u64, mark: Mark) {
+    if end <= start {
+        return
+    }
+    let text = line[start..end].clone()
+    emitter_push(mut em, text, mark)
+}
+
+priv fn emitter_push(mut em: Emitter, text: str, mark: Mark) {
+    if text.len() == 0 {
+        return
+    }
+    if em.pieces.len() > 0 {
+        let last_idx = em.pieces.len() - 1
+        if em.pieces[last_idx].mark == mark {
+            em.pieces[last_idx].text.push(text)
+            return
+        }
+    }
+    em.pieces.push(piece_new(text, mark))
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_' || b >= 128
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b >= 128
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn is_pascal(word: str) -> bool {
+    if word.len() == 0 {
+        return false
+    }
+    let b0 = word.byte(0)
+    b0 >= 'A' && b0 <= 'Z'
+}
+
+priv fn list_contains(list: [str], word: str) -> bool {
+    for item in list {
+        if item == word {
+            return true
+        }
+    }
+    false
+}
+
+priv fn list_contains_ci(list: [str], word: str) -> bool {
+    let lower = ascii_lower_str(word)
+    list_contains(list, lower)
+}
+
+priv fn scan_ident_end(line: str, start: u64) -> u64 {
+    let i = start
+    while i < line.len() && is_ident_continue(line.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn scan_number_end(line: str, start: u64) -> u64 {
+    let n = line.len()
+    let i = start
+    if i + 1 < n && line.byte(i) == '0' {
+        let b1 = line.byte(i + 1)
+        if b1 == 'x' || b1 == 'X' || b1 == 'b' || b1 == 'B' || b1 == 'o' || b1 == 'O' {
+            i += 2
+            while i < n && (is_ascii_alnum(line.byte(i)) || line.byte(i) == '_') {
+                i += 1
+            }
+            return i
+        }
+    }
+    if i < n && line.byte(i) == '.' {
+        i += 1
+    }
+    while i < n && (is_ascii_digit(line.byte(i)) || line.byte(i) == '_') {
+        i += 1
+    }
+    if i + 1 < n && line.byte(i) == '.' && is_ascii_digit(line.byte(i + 1)) {
+        i += 1
+        while i < n && (is_ascii_digit(line.byte(i)) || line.byte(i) == '_') {
+            i += 1
+        }
+    }
+    if i < n && (line.byte(i) == 'e' || line.byte(i) == 'E') {
+        let look = i + 1
+        if look < n && (line.byte(look) == '+' || line.byte(look) == '-') {
+            look += 1
+        }
+        if look < n && is_ascii_digit(line.byte(look)) {
+            i = look
+            while i < n && (is_ascii_digit(line.byte(i)) || line.byte(i) == '_') {
+                i += 1
+            }
+        }
+    }
+    while i < n && (is_ascii_alnum(line.byte(i)) || line.byte(i) == '_') {
+        i += 1
+    }
+    i
+}
+
+priv fn scan_quoted_end(line: str, start: u64, quote: u8, escapes: bool) -> u64 {
+    let n = line.len()
+    let i = start + 1
+    while i < n {
+        let b = line.byte(i)
+        if escapes && b == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        i += 1
+        if b == quote {
+            break
+        }
+    }
+    i
+}
+
+priv fn scan_block_comment_end(line: str, start: u64) -> u64 {
+    let n = line.len()
+    let i = start + 2
+    while i + 1 < n {
+        if line.byte(i) == '*' && line.byte(i + 1) == '/' {
+            return i + 2
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn starts_at(line: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > line.len() {
+        return false
+    }
+    let j = 0u64
+    while j < needle.len() {
+        if line.byte(pos + j) != needle.byte(j) {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+priv fn next_utf8_char_end(line: str, pos: u64) -> u64 {
+    if pos >= line.len() {
+        return line.len()
+    }
+    let d = std.text.decode_char(line, pos)
+    let step = d.len
+    if step == 0 {
+        return pos + 1
+    }
+    std.num.min(pos + step, line.len())
+}
+
+// ---------------------------------------------------------------------------
+// Keyword and type tables
+// ---------------------------------------------------------------------------
+
+priv const RUST_KW: [str; 42] = [
+    "as", "async", "await", "break", "const", "continue", "crate", "default",
+    "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
+    "let", "loop", "macro", "match", "mod", "move", "mut", "pub", "ref",
+    "return", "self", "Self", "static", "struct", "super", "trait", "true",
+    "try", "type", "union", "unsafe", "use", "where", "while",
+]
+
+priv const RUST_TY: [str; 25] = [
+    "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize",
+    "str", "u8", "u16", "u32", "u64", "u128", "usize", "String", "Vec",
+    "Option", "Result", "Box", "Rc", "Arc", "HashMap",
+]
+
+priv const PYTHON_KW: [str; 36] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break",
+    "case", "class", "continue", "def", "del", "elif", "else", "except",
+    "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+    "match", "nonlocal", "not", "or", "pass", "raise", "return", "try",
+    "while", "with",
+]
+
+priv const PYTHON_TY: [str; 20] = [
+    "int", "float", "str", "bool", "bytes", "list", "dict", "set", "tuple",
+    "object", "type", "self", "cls", "Dict", "List", "Iterable", "Optional",
+    "Any", "Union", "Sequence",
+]
+
+priv const JS_KW: [str; 42] = [
+    "as", "async", "await", "break", "case", "catch", "class", "const",
+    "continue", "default", "delete", "do", "else", "enum", "export", "extends",
+    "false", "finally", "for", "from", "function", "if", "implements",
+    "import", "in", "instanceof", "interface", "let", "new", "null", "of",
+    "private", "protected", "public", "return", "static", "super", "switch",
+    "this", "throw", "true", "try",
+]
+
+priv const JS_KW2: [str; 8] = [
+    "type", "typeof", "undefined", "var", "void", "while", "with", "yield",
+]
+
+priv const JS_TY: [str; 18] = [
+    "Array", "Boolean", "Date", "Error", "Function", "JSON", "Map", "Math",
+    "Number", "Object", "Promise", "RegExp", "Request", "Response", "Set",
+    "String", "URL", "AbortController",
+]
+
+priv const GO_KW: [str; 28] = [
+    "break", "case", "chan", "const", "continue", "default", "defer", "else",
+    "fallthrough", "false", "for", "func", "go", "goto", "if", "import",
+    "interface", "iota", "map", "nil", "package", "range", "return", "select",
+    "struct", "switch", "true", "type",
+]
+
+priv const GO_TY: [str; 18] = [
+    "any", "bool", "byte", "error", "float32", "float64", "int", "int8",
+    "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16",
+    "uint32", "uint64",
+]
+
+priv const C_KW: [str; 38] = [
+    "auto", "bool", "break", "case", "char", "const", "continue", "default",
+    "do", "double", "else", "enum", "extern", "false", "float", "for", "goto",
+    "if", "inline", "int", "long", "register", "return", "short", "signed",
+    "sizeof", "static", "struct", "switch", "true", "typedef", "union",
+    "unsigned", "void", "volatile", "while", "nullptr", "namespace",
+]
+
+priv const C_TY: [str; 12] = [
+    "FILE", "int8_t", "int16_t", "int32_t", "int64_t", "size_t", "ssize_t",
+    "uint8_t", "uint16_t", "uint32_t", "uint64_t", "ptrdiff_t",
+]
+
+priv const JAVA_KW: [str; 40] = [
+    "abstract", "boolean", "break", "byte", "case", "catch", "char", "class",
+    "continue", "default", "do", "double", "else", "enum", "extends", "false",
+    "final", "finally", "float", "for", "if", "implements", "import",
+    "instanceof", "int", "interface", "long", "new", "null", "package",
+    "private", "protected", "public", "return", "short", "static", "super",
+    "switch", "this", "throw",
+]
+
+priv const JAVA_KW2: [str; 8] = [
+    "throws", "true", "try", "var", "void", "while", "record", "sealed",
+]
+
+priv const CSHARP_KW: [str; 40] = [
+    "abstract", "as", "async", "await", "bool", "break", "byte", "case",
+    "catch", "char", "class", "const", "continue", "decimal", "default", "do",
+    "double", "else", "enum", "false", "finally", "float", "for", "foreach",
+    "if", "in", "int", "interface", "internal", "is", "long", "namespace",
+    "new", "null", "object", "override", "private", "protected", "public",
+    "readonly",
+]
+
+priv const CSHARP_KW2: [str; 14] = [
+    "record", "ref", "return", "sealed", "static", "string", "struct",
+    "switch", "this", "throw", "true", "try", "using", "var",
+]
+
+priv const SWIFT_KW: [str; 36] = [
+    "actor", "as", "async", "await", "break", "case", "catch", "class",
+    "continue", "default", "defer", "do", "else", "enum", "extension", "false",
+    "for", "func", "guard", "if", "import", "in", "init", "internal", "is",
+    "let", "nil", "private", "protocol", "public", "return", "self", "static",
+    "struct", "switch", "throw",
+]
+
+priv const SWIFT_KW2: [str; 8] = [
+    "throws", "true", "try", "typealias", "var", "where", "while", "override",
+]
+
+priv const KOTLIN_KW: [str; 34] = [
+    "abstract", "as", "break", "by", "catch", "class", "companion", "const",
+    "continue", "data", "do", "else", "enum", "false", "finally", "for", "fun",
+    "if", "import", "in", "interface", "internal", "is", "lateinit", "null",
+    "object", "open", "override", "package", "private", "protected", "public",
+    "return", "sealed",
+]
+
+priv const KOTLIN_KW2: [str; 10] = [
+    "super", "suspend", "this", "throw", "true", "try", "val", "var", "when",
+    "while",
+]
+
+priv const RUBY_KW: [str; 34] = [
+    "BEGIN", "END", "alias", "and", "begin", "break", "case", "class", "def",
+    "do", "else", "elsif", "end", "ensure", "false", "for", "if", "in",
+    "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "return",
+    "self", "super", "then", "true", "undef", "unless", "until",
+]
+
+priv const RUBY_KW2: [str; 6] = [
+    "when", "while", "yield", "require", "include", "extend",
+]
+
+priv const PHP_KW: [str; 36] = [
+    "abstract", "and", "array", "as", "break", "case", "catch", "class",
+    "const", "continue", "declare", "default", "do", "echo", "else", "elseif",
+    "extends", "false", "final", "finally", "fn", "for", "foreach", "function",
+    "if", "implements", "include", "interface", "match", "namespace", "new",
+    "null", "or", "private", "protected", "public",
+]
+
+priv const PHP_KW2: [str; 14] = [
+    "readonly", "require", "return", "static", "switch", "throw", "trait",
+    "true", "try", "use", "var", "void", "while", "yield",
+]
+
+priv const LUA_KW: [str; 22] = [
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function",
+    "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return",
+    "then", "true", "until", "while",
+]
+
+priv const SQL_KW: [str; 48] = [
+    "all", "alter", "and", "as", "asc", "avg", "begin", "between", "by",
+    "case", "commit", "count", "create", "delete", "desc", "distinct", "drop",
+    "else", "end", "exists", "from", "group", "having", "in", "inner",
+    "insert", "into", "is", "join", "left", "like", "limit", "max", "min",
+    "not", "null", "on", "or", "order", "outer", "over", "partition", "select",
+    "set", "sum", "table", "then", "update",
+]
+
+priv const SQL_KW2: [str; 10] = [
+    "values", "when", "where", "with", "union", "unique", "primary", "key",
+    "references", "returning",
+]
+
+priv const SQL_TY: [str; 16] = [
+    "bigint", "blob", "bool", "boolean", "char", "date", "decimal", "float",
+    "int", "integer", "json", "jsonb", "numeric", "text", "timestamp",
+    "varchar",
+]
+
+priv const SHELL_KW: [str; 32] = [
+    "alias", "break", "case", "cd", "continue", "declare", "do", "done",
+    "echo", "elif", "else", "esac", "eval", "exec", "exit", "export", "false",
+    "fi", "for", "function", "if", "in", "local", "printf", "read", "readonly",
+    "return", "set", "shift", "source", "then", "true",
+]
+
+priv const SHELL_KW2: [str; 6] = [
+    "trap", "unset", "until", "wait", "while", "test",
+]
+
+priv const DOCKER_KW: [str; 18] = [
+    "FROM", "RUN", "CMD", "LABEL", "MAINTAINER", "EXPOSE", "ENV", "ADD",
+    "COPY", "ENTRYPOINT", "VOLUME", "USER", "WORKDIR", "ARG", "ONBUILD",
+    "STOPSIGNAL", "HEALTHCHECK", "SHELL",
+]
+
+// ---------------------------------------------------------------------------
+// Generic & format-specific lexers
+// ---------------------------------------------------------------------------
+
+priv fn lex_c_like(
+    line: str,
+    kw1: [str],
+    kw2: [str],
+    tys: [str],
+    hash_preprocessor: bool,
+    backtick_strings: bool,
+    php_vars: bool,
+    rust_macros: bool,
+) -> Vec<Piece> {
+    let em = emitter_new()
+    let n = line.len()
+    let i = 0u64
+    let first_non_ws = true
+    while i < n {
+        let b = line.byte(i)
+        if is_ascii_ws(b) {
+            let start = i
+            while i < n && is_ascii_ws(line.byte(i)) {
+                i += 1
+            }
+            emitter_push_span(mut em, line, start, i, .CodeBlock)
+            continue
+        }
+        if first_non_ws && hash_preprocessor && b == '#' {
+            let end = scan_ident_end(line, i + 1)
+            emitter_push_span(mut em, line, i, end, .CodeKeyword)
+            i = end
+            first_non_ws = false
+            continue
+        }
+        if php_vars && starts_at(line, i, "<?php") {
+            emitter_push_span(mut em, line, i, i + 5, .CodeKeyword)
+            i += 5
+            first_non_ws = false
+            continue
+        }
+        if php_vars && starts_at(line, i, "?>") {
+            emitter_push_span(mut em, line, i, i + 2, .CodeKeyword)
+            i += 2
+            first_non_ws = false
+            continue
+        }
+        first_non_ws = false
+
+        if starts_at(line, i, "//") {
+            emitter_push_span(mut em, line, i, n, .CodeComment)
+            return em.pieces
+        }
+        if starts_at(line, i, "/*") {
+            let end = scan_block_comment_end(line, i)
+            emitter_push_span(mut em, line, i, end, .CodeComment)
+            i = end
+            continue
+        }
+        if rust_macros && starts_at(line, i, "#[") {
+            let end = i + 2
+            while end < n && line.byte(end) != ']' {
+                end += 1
+            }
+            if end < n {
+                end += 1
+            }
+            emitter_push_span(mut em, line, i, end, .CodeType)
+            i = end
+            continue
+        }
+        if b == '"' || b == '\'' || (backtick_strings && b == '`') {
+            let end = scan_quoted_end(line, i, b, true)
+            emitter_push_span(mut em, line, i, end, .CodeString)
+            i = end
+            continue
+        }
+        if php_vars && b == '$' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
+            let end = scan_ident_end(line, i + 1)
+            emitter_push_span(mut em, line, i, end, .CodeType)
+            i = end
+            continue
+        }
+        if b == '@' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
+            let end = scan_ident_end(line, i + 1)
+            emitter_push_span(mut em, line, i, end, .CodeType)
+            i = end
+            continue
+        }
+        if is_ascii_digit(b) || (b == '.' && i + 1 < n && is_ascii_digit(line.byte(i + 1))) {
+            let end = scan_number_end(line, i)
+            emitter_push_span(mut em, line, i, end, .CodeNumber)
+            i = end
+            continue
+        }
+        if is_ident_start(b) {
+            let end = scan_ident_end(line, i)
+            let word = line[i..end]
+            if rust_macros && end < n && line.byte(end) == '!' {
+                emitter_push_span(mut em, line, i, end + 1, .CodeKeyword)
+                i = end + 1
+                continue
+            }
+            let mark = if list_contains(kw1, word) || list_contains(kw2, word) {
+                Mark.CodeKeyword
+            } else if list_contains(tys, word) || is_pascal(word) {
+                Mark.CodeType
+            } else {
+                Mark.CodeBlock
+            }
+            emitter_push_span(mut em, line, i, end, mark)
+            i = end
+            continue
+        }
+        let next = next_utf8_char_end(line, i)
+        emitter_push_span(mut em, line, i, next, .CodeBlock)
+        i = next
+    }
+    em.pieces
+}
+
+priv fn lex_hash_lang(
+    line: str,
+    kw1: [str],
+    kw2: [str],
+    tys: [str],
+    shell_vars: bool,
+    ruby_syms: bool,
+) -> Vec<Piece> {
+    let em = emitter_new()
+    let n = line.len()
+    let i = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == '#' {
+            emitter_push_span(mut em, line, i, n, .CodeComment)
+            return em.pieces
+        }
+        if b == '"' || b == '\'' || (shell_vars && b == '`') {
+            let escapes = b != '\''
+            let end = scan_quoted_end(line, i, b, escapes)
+            emitter_push_span(mut em, line, i, end, .CodeString)
+            i = end
+            continue
+        }
+        if b == '@' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
+            let end = scan_ident_end(line, i + 1)
+            emitter_push_span(mut em, line, i, end, .CodeType)
+            i = end
+            continue
+        }
+        if ruby_syms && b == ':' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
+            let end = scan_ident_end(line, i + 1)
+            emitter_push_span(mut em, line, i, end, .CodeString)
+            i = end
+            continue
+        }
+        if shell_vars && b == '$' && i + 1 < n {
+            if line.byte(i + 1) == '{' {
+                let end = i + 2
+                while end < n && line.byte(end) != '}' {
+                    end += 1
+                }
+                if end < n {
+                    end += 1
+                }
+                emitter_push_span(mut em, line, i, end, .CodeType)
+                i = end
+                continue
+            }
+            if is_ident_start(line.byte(i + 1)) || is_ascii_digit(line.byte(i + 1)) {
+                let end = scan_ident_end(line, i + 1)
+                emitter_push_span(mut em, line, i, end, .CodeType)
+                i = end
+                continue
+            }
+        }
+        if is_ascii_digit(b) {
+            let end = scan_number_end(line, i)
+            emitter_push_span(mut em, line, i, end, .CodeNumber)
+            i = end
+            continue
+        }
+        if is_ident_start(b) {
+            let end = scan_ident_end(line, i)
+            let word = line[i..end]
+            let mark = if list_contains(kw1, word) || list_contains(kw2, word) {
+                Mark.CodeKeyword
+            } else if list_contains(tys, word) || (!shell_vars && is_pascal(word)) {
+                Mark.CodeType
+            } else {
+                Mark.CodeBlock
+            }
+            emitter_push_span(mut em, line, i, end, mark)
+            i = end
+            continue
+        }
+        let next = next_utf8_char_end(line, i)
+        emitter_push_span(mut em, line, i, next, .CodeBlock)
+        i = next
+    }
+    em.pieces
+}
+
+priv fn lex_dash_comment_lang(line: str, is_sql: bool) -> Vec<Piece> {
+    let em = emitter_new()
+    let n = line.len()
+    let i = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if starts_at(line, i, "--") {
+            emitter_push_span(mut em, line, i, n, .CodeComment)
+            return em.pieces
+        }
+        if b == '"' || b == '\'' {
+            let end = scan_quoted_end(line, i, b, !is_sql)
+            emitter_push_span(mut em, line, i, end, .CodeString)
+            i = end
+            continue
+        }
+        if is_ascii_digit(b) {
+            let end = scan_number_end(line, i)
+            emitter_push_span(mut em, line, i, end, .CodeNumber)
+            i = end
+            continue
+        }
+        if is_ident_start(b) {
+            let end = scan_ident_end(line, i)
+            let word = line[i..end]
+            let mark = if is_sql {
+                if list_contains_ci(SQL_KW, word) || list_contains_ci(SQL_KW2, word) {
+                    Mark.CodeKeyword
+                } else if list_contains_ci(SQL_TY, word) {
+                    Mark.CodeType
+                } else {
+                    Mark.CodeBlock
+                }
+            } else {
+                if list_contains(LUA_KW, word) {
+                    Mark.CodeKeyword
+                } else if is_pascal(word) {
+                    Mark.CodeType
+                } else {
+                    Mark.CodeBlock
+                }
+            }
+            emitter_push_span(mut em, line, i, end, mark)
+            i = end
+            continue
+        }
+        let next = next_utf8_char_end(line, i)
+        emitter_push_span(mut em, line, i, next, .CodeBlock)
+        i = next
+    }
+    em.pieces
+}
+
+priv fn lex_json(line: str) -> Vec<Piece> {
+    let em = emitter_new()
+    let n = line.len()
+    let i = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == '"' {
+            let end = scan_quoted_end(line, i, '"', true)
+            let look = end
+            while look < n && is_ascii_ws(line.byte(look)) {
+                look += 1
+            }
+            let mark = if look < n && line.byte(look) == ':' {
+                Mark.CodeType
+            } else {
+                Mark.CodeString
+            }
+            emitter_push_span(mut em, line, i, end, mark)
+            i = end
+            continue
+        }
+        if is_ascii_digit(b) || (b == '-' && i + 1 < n && is_ascii_digit(line.byte(i + 1))) {
+            let start = i
+            if b == '-' {
+                i += 1
+            }
+            let end = scan_number_end(line, i)
+            emitter_push_span(mut em, line, start, end, .CodeNumber)
+            i = end
+            continue
+        }
+        if is_ident_start(b) {
+            let end = scan_ident_end(line, i)
+            let word = line[i..end]
+            let mark = if word == "true" || word == "false" || word == "null" {
+                Mark.CodeKeyword
+            } else {
+                Mark.CodeBlock
+            }
+            emitter_push_span(mut em, line, i, end, mark)
+            i = end
+            continue
+        }
+        let next = next_utf8_char_end(line, i)
+        emitter_push_span(mut em, line, i, next, .CodeBlock)
+        i = next
+    }
+    em.pieces
+}
+
+priv fn lex_kv_config(line: str, is_yaml: bool, is_ini: bool) -> Vec<Piece> {
+    let em = emitter_new()
+    let n = line.len()
+    let i = 0u64
+    while i < n && is_ascii_ws(line.byte(i)) {
+        i += 1
+    }
+    if i > 0 {
+        emitter_push_span(mut em, line, 0, i, .CodeBlock)
+    }
+    if i >= n {
+        return em.pieces
+    }
+    let b0 = line.byte(i)
+    if b0 == '#' || (is_ini && b0 == ';') {
+        emitter_push_span(mut em, line, i, n, .CodeComment)
+        return em.pieces
+    }
+    if !is_yaml && b0 == '[' {
+        let close = i + 1
+        while close < n && line.byte(close) != ']' {
+            close += 1
+        }
+        if close < n {
+            close += 1
+            if close < n && line.byte(close) == ']' {
+                close += 1
+            }
+        }
+        emitter_push_span(mut em, line, i, close, .CodeKeyword)
+        if close < n {
+            emitter_push_span(mut em, line, close, n, .CodeBlock)
+        }
+        return em.pieces
+    }
+    let sep: u8 = if is_yaml { ':' } else { '=' }
+    let sep_pos = n
+    let scan = i
+    while scan < n {
+        let ch = line.byte(scan)
+        if ch == '"' || ch == '\'' || ch == '#' {
+            break
+        }
+        if ch == sep {
+            sep_pos = scan
+            break
+        }
+        scan += 1
+    }
+    if sep_pos < n {
+        emitter_push_span(mut em, line, i, sep_pos, .CodeType)
+        emitter_push_span(mut em, line, sep_pos, sep_pos + 1, .CodeBlock)
+        i = sep_pos + 1
+    }
+    // Highlight value portion
+    while i < n {
+        let b = line.byte(i)
+        if b == '#' || (is_ini && b == ';') {
+            emitter_push_span(mut em, line, i, n, .CodeComment)
+            return em.pieces
+        }
+        if b == '"' || b == '\'' {
+            let end = scan_quoted_end(line, i, b, b == '"')
+            emitter_push_span(mut em, line, i, end, .CodeString)
+            i = end
+            continue
+        }
+        if is_ascii_digit(b) {
+            let end = scan_number_end(line, i)
+            emitter_push_span(mut em, line, i, end, .CodeNumber)
+            i = end
+            continue
+        }
+        if is_ident_start(b) {
+            let end = scan_ident_end(line, i)
+            let word = line[i..end]
+            let mark = if word == "true" || word == "false" || word == "null" || word == "yes" || word == "no" {
+                Mark.CodeKeyword
+            } else {
+                Mark.CodeBlock
+            }
+            emitter_push_span(mut em, line, i, end, mark)
+            i = end
+            continue
+        }
+        let next = next_utf8_char_end(line, i)
+        emitter_push_span(mut em, line, i, next, .CodeBlock)
+        i = next
+    }
+    em.pieces
+}
+
+priv fn lex_html(line: str) -> Vec<Piece> {
+    let em = emitter_new()
+    let n = line.len()
+    let i = 0u64
+    while i < n {
+        if starts_at(line, i, "<!--") {
+            let end = i + 4
+            while end + 2 < n {
+                if starts_at(line, end, "-->") {
+                    end += 3
+                    break
+                }
+                end += 1
+            }
+            if end + 2 >= n {
+                end = n
+            }
+            emitter_push_span(mut em, line, i, end, .CodeComment)
+            i = end
+            continue
+        }
+        if line.byte(i) == '<' {
+            let start = i
+            i += 1
+            if i < n && (line.byte(i) == '/' || line.byte(i) == '!') {
+                i += 1
+            }
+            let tag_end = i
+            while tag_end < n && (is_ascii_alnum(line.byte(tag_end)) || line.byte(tag_end) == '-' || line.byte(tag_end) == ':') {
+                tag_end += 1
+            }
+            emitter_push_span(mut em, line, start, tag_end, .CodeKeyword)
+            i = tag_end
+            while i < n && line.byte(i) != '>' {
+                let b = line.byte(i)
+                if b == '"' || b == '\'' {
+                    let end = scan_quoted_end(line, i, b, false)
+                    emitter_push_span(mut em, line, i, end, .CodeString)
+                    i = end
+                } else if is_ident_start(b) {
+                    let end = i
+                    while end < n && (is_ascii_alnum(line.byte(end)) || line.byte(end) == '-' || line.byte(end) == '_') {
+                        end += 1
+                    }
+                    emitter_push_span(mut em, line, i, end, .CodeType)
+                    i = end
+                } else {
+                    let next = next_utf8_char_end(line, i)
+                    emitter_push_span(mut em, line, i, next, .CodeBlock)
+                    i = next
+                }
+            }
+            if i < n && line.byte(i) == '>' {
+                emitter_push_span(mut em, line, i, i + 1, .CodeKeyword)
+                i += 1
+            }
+            continue
+        }
+        let next = next_utf8_char_end(line, i)
+        emitter_push_span(mut em, line, i, next, .CodeBlock)
+        i = next
+    }
+    em.pieces
+}
+
+priv fn lex_css(line: str) -> Vec<Piece> {
+    let em = emitter_new()
+    let n = line.len()
+    let i = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if starts_at(line, i, "/*") {
+            let end = scan_block_comment_end(line, i)
+            emitter_push_span(mut em, line, i, end, .CodeComment)
+            i = end
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let end = scan_quoted_end(line, i, b, true)
+            emitter_push_span(mut em, line, i, end, .CodeString)
+            i = end
+            continue
+        }
+        if b == '#' && i + 1 < n && is_ascii_alnum(line.byte(i + 1)) {
+            let end = scan_ident_end(line, i + 1)
+            emitter_push_span(mut em, line, i, end, .CodeNumber)
+            i = end
+            continue
+        }
+        if (b == '.' || b == ':') && i + 1 < n && is_ascii_alpha(line.byte(i + 1)) {
+            let end = i + 1
+            while end < n && (is_ascii_alnum(line.byte(end)) || line.byte(end) == '-') {
+                end += 1
+            }
+            emitter_push_span(mut em, line, i, end, .CodeType)
+            i = end
+            continue
+        }
+        if is_ascii_digit(b) {
+            let end = scan_number_end(line, i)
+            emitter_push_span(mut em, line, i, end, .CodeNumber)
+            i = end
+            continue
+        }
+        if is_ascii_alpha(b) || b == '-' {
+            let end = i
+            while end < n && (is_ascii_alnum(line.byte(end)) || line.byte(end) == '-' || line.byte(end) == '_') {
+                end += 1
+            }
+            let look = end
+            while look < n && is_ascii_ws(line.byte(look)) {
+                look += 1
+            }
+            let mark = if look < n && line.byte(look) == ':' {
+                Mark.CodeKeyword
+            } else {
+                Mark.CodeBlock
+            }
+            emitter_push_span(mut em, line, i, end, mark)
+            i = end
+            continue
+        }
+        let next = next_utf8_char_end(line, i)
+        emitter_push_span(mut em, line, i, next, .CodeBlock)
+        i = next
+    }
+    em.pieces
+}
+
+priv fn lex_make(line: str) -> Vec<Piece> {
+    let em = emitter_new()
+    let n = line.len()
+    let i = 0u64
+    while i < n && is_ascii_ws(line.byte(i)) {
+        i += 1
+    }
+    if i < n && line.byte(i) == '#' {
+        if i > 0 {
+            emitter_push_span(mut em, line, 0, i, .CodeBlock)
+        }
+        emitter_push_span(mut em, line, i, n, .CodeComment)
+        return em.pieces
+    }
+    // Target or variable line if not tab-indented
+    if n > 0 && line.byte(0) != '\t' {
+        let colon = n
+        let scan = 0u64
+        while scan < n {
+            if line.byte(scan) == ':' || line.byte(scan) == '=' {
+                colon = scan
+                break
+            }
+            scan += 1
+        }
+        if colon < n {
+            emitter_push_span(mut em, line, 0, colon, .CodeKeyword)
+            i = colon
+        } else {
+            i = 0
+        }
+    } else {
+        i = 0
+    }
+    while i < n {
+        let b = line.byte(i)
+        if b == '#' {
+            emitter_push_span(mut em, line, i, n, .CodeComment)
+            return em.pieces
+        }
+        if b == '$' && i + 1 < n {
+            let b1 = line.byte(i + 1)
+            if b1 == '(' || b1 == '{' {
+                let close: u8 = if b1 == '(' { ')' } else { '}' }
+                let end = i + 2
+                while end < n && line.byte(end) != close {
+                    end += 1
+                }
+                if end < n {
+                    end += 1
+                }
+                emitter_push_span(mut em, line, i, end, .CodeType)
+                i = end
+                continue
+            }
+            emitter_push_span(mut em, line, i, i + 2, .CodeType)
+            i += 2
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let end = scan_quoted_end(line, i, b, b == '"')
+            emitter_push_span(mut em, line, i, end, .CodeString)
+            i = end
+            continue
+        }
+        let next = next_utf8_char_end(line, i)
+        emitter_push_span(mut em, line, i, next, .CodeBlock)
+        i = next
+    }
+    em.pieces
+}
+
+priv fn lex_docker(line: str) -> Vec<Piece> {
+    let em = emitter_new()
+    let n = line.len()
+    let i = 0u64
+    while i < n && is_ascii_ws(line.byte(i)) {
+        i += 1
+    }
+    if i > 0 {
+        emitter_push_span(mut em, line, 0, i, .CodeBlock)
+    }
+    if i >= n {
+        return em.pieces
+    }
+    if line.byte(i) == '#' {
+        emitter_push_span(mut em, line, i, n, .CodeComment)
+        return em.pieces
+    }
+    let end = scan_ident_end(line, i)
+    let word = line[i..end]
+    if list_contains_ci(DOCKER_KW, word) {
+        emitter_push_span(mut em, line, i, end, .CodeKeyword)
+        i = end
+    }
+    while i < n {
+        let b = line.byte(i)
+        if b == '#' {
+            emitter_push_span(mut em, line, i, n, .CodeComment)
+            return em.pieces
+        }
+        if b == '"' || b == '\'' {
+            let qend = scan_quoted_end(line, i, b, b == '"')
+            emitter_push_span(mut em, line, i, qend, .CodeString)
+            i = qend
+            continue
+        }
+        if is_ident_start(b) {
+            let wend = scan_ident_end(line, i)
+            let w = line[i..wend]
+            let mark = if w == "AS" || w == "as" { Mark.CodeKeyword } else { Mark.CodeBlock }
+            emitter_push_span(mut em, line, i, wend, mark)
+            i = wend
+            continue
+        }
+        let next = next_utf8_char_end(line, i)
+        emitter_push_span(mut em, line, i, next, .CodeBlock)
+        i = next
+    }
+    em.pieces
+}
+
+priv fn lex_diff(line: str) -> Vec<Piece> {
+    let em = emitter_new()
+    if line.len() == 0 {
+        return em.pieces
+    }
+    if starts_at(line, 0, "+++") || starts_at(line, 0, "---") {
+        emitter_push(mut em, line, .CodeType)
+    } else if starts_at(line, 0, "@@") {
+        emitter_push(mut em, line, .CodeKeyword)
+    } else if line.byte(0) == '+' {
+        emitter_push(mut em, line, .CodeDiffAdd)
+    } else if line.byte(0) == '-' {
+        emitter_push(mut em, line, .CodeDiffDel)
+    } else {
+        emitter_push(mut em, line, .CodeBlock)
+    }
+    em.pieces
+}
+
+priv fn lex_markdown_code(line: str) -> Vec<Piece> {
+    let em = emitter_new()
+    let n = line.len()
+    let i = 0u64
+    while i < n && is_ascii_ws(line.byte(i)) {
+        i += 1
+    }
+    if i < n && line.byte(i) == '#' {
+        emitter_push(mut em, line, .H3)
+        return em.pieces
+    }
+    if i < n && line.byte(i) == '>' {
+        emitter_push(mut em, line, .Dim)
+        return em.pieces
+    }
+    if i + 1 < n && (line.byte(i) == '-' || line.byte(i) == '*') && line.byte(i + 1) == ' ' {
+        emitter_push_span(mut em, line, 0, i + 2, .CodeKeyword)
+        emitter_push_span(mut em, line, i + 2, n, .CodeBlock)
+        return em.pieces
+    }
+    emitter_push(mut em, line, .CodeBlock)
+    em.pieces
+}
+
+pub fn highlight_line(lang: fintax.Language, line: str) -> Vec<Piece> {
+    if line.len() == 0 {
+        return Vec.new()
+    }
+    let empty_list: [str; 0] = []
+    match lang {
+        .Rust => lex_c_like(line, RUST_KW, empty_list, RUST_TY, false, false, false, true),
+        .Python => lex_hash_lang(line, PYTHON_KW, empty_list, PYTHON_TY, false, false),
+        .Javascript => lex_c_like(line, JS_KW, JS_KW2, JS_TY, false, true, false, false),
+        .Go => lex_c_like(line, GO_KW, empty_list, GO_TY, false, true, false, false),
+        .C => lex_c_like(line, C_KW, empty_list, C_TY, true, false, false, false),
+        .Java => lex_c_like(line, JAVA_KW, JAVA_KW2, empty_list, false, false, false, false),
+        .Csharp => lex_c_like(line, CSHARP_KW, CSHARP_KW2, empty_list, true, false, false, false),
+        .Swift => lex_c_like(line, SWIFT_KW, SWIFT_KW2, empty_list, false, false, false, false),
+        .Kotlin => lex_c_like(line, KOTLIN_KW, KOTLIN_KW2, empty_list, false, false, false, false),
+        .Ruby => lex_hash_lang(line, RUBY_KW, RUBY_KW2, empty_list, false, true),
+        .Php => lex_c_like(line, PHP_KW, PHP_KW2, empty_list, false, false, true, false),
+        .Lua => lex_dash_comment_lang(line, false),
+        .Sql => lex_dash_comment_lang(line, true),
+        .Yaml => lex_kv_config(line, true, false),
+        .Toml => lex_kv_config(line, false, false),
+        .Markdown => lex_markdown_code(line),
+        .Shell => lex_hash_lang(line, SHELL_KW, SHELL_KW2, empty_list, true, false),
+        .Json => lex_json(line),
+        .Html => lex_html(line),
+        .Css => lex_css(line),
+        .Ini => lex_kv_config(line, false, true),
+        .Make => lex_make(line),
+        .Docker => lex_docker(line),
+        .Diff => lex_diff(line),
+        .Plain => [piece_new(line, .CodeBlock)],
+    }
+}

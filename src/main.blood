@@ -311,7 +311,7 @@ fn run_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { s
             }
             top = parsed
         } else if arg == "-h" || arg == "--help" {
-            write_stdout("usage: fintax [--json] [--content-only] [--top N] [--segments] [--regions] [--less] [FILE ...]\n")?
+            write_stdout("usage: fintax [--json] [--content-only] [--top N] [--segments] [--regions] [FILE ...]\n")?
             return 0
         } else if arg == "-" {
             inputs.push(arg.clone())
@@ -380,27 +380,6 @@ fn run_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { s
     0
 }
 
-priv fn extract_less_args(args: [str]) -> Option<Vec<str>> {
-    let found = false
-    let forwarded: Vec<str> = Vec.with_capacity(args.len())
-    let after_dd = false
-    for arg in args {
-        if !after_dd && arg == "--" {
-            after_dd = true
-            forwarded.push(arg.clone())
-        } else if !after_dd && !found && arg == "--less" {
-            found = true
-        } else {
-            forwarded.push(arg.clone())
-        }
-    }
-    if found {
-        .Some(forwarded)
-    } else {
-        .None
-    }
-}
-
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     try {
         run_inner(args)?
@@ -409,13 +388,6 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
-    if extract_less_args(args) is .Some(less_args) {
-        return fintax.less.run(less_args)
-    }
-    run(args)
-}
-
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
-    run_cli(std.os.args())
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    run(std.os.args())
 }

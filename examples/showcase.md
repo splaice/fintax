@@ -10,9 +10,9 @@ tags:
 
 # Fintax Multi-Syntax Showcase
 
-This document demonstrates **`fintax`** detecting and segmenting all **25 supported syntaxes** inside a single Markdown file, rendered by `fintax --less` with left-side line numbers and horizontal syntax dividers.
+This document demonstrates **`fintax`** detecting and segmenting all **25 supported syntaxes** inside a single Markdown file.
 
-> Every horizontal rule shows the **line range** on the left and the **detected language** on the right, without occupying a source line number.
+> Try `fintax --segments examples/showcase.md` to inspect every detected language range and confidence score.
 
 ## 1. Rust (untagged fence — detected purely by content)
 
@@ -428,7 +428,7 @@ RUN apk add --no-cache ca-certificates
 COPY target/blood/fintax /usr/local/bin/fintax
 COPY examples/showcase.md /app/showcase.md
 ENV TERM=xterm-256color
-ENTRYPOINT ["/usr/local/bin/fintax", "--less", "/app/showcase.md"]
+ENTRYPOINT ["/usr/local/bin/fintax", "--segments", "/app/showcase.md"]
 ```
 
 ## 23. Diff
